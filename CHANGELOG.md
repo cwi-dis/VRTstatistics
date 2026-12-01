@@ -19,6 +19,7 @@ combined.json format version scheme).
 - Dash writers got tile numbers one too low (`pc.writer.-1`); re-ingest Dash runs (#62)
 - `checks.report_frame_accounting()`: per direction and tile, the frames each point cloud stage handled and why frames were lost between stages, for checker scripts (#57)
 - More checks for checker scripts: `check_drops`, `check_unaccounted` (frame accounting above a threshold), `check_unused`, `check_unity_logs`; `frame_accounting()` returns the funnel as data (#53, #57)
+- New view `user-perceived-latency`: per direction the picture age (oldest and youngest on screen) against the synchronizer target, their difference, the spread and the rendered frame rate (#63)
 
 ## [1.4.6] — 2026-11-25
 

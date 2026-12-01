@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Type
+import numpy as np
 import pandas as pd
 
 from .datastore import DataStore, DataStoreError
@@ -25,6 +26,9 @@ __all__ = [
     "has_new_latency_meanings",
     "has_drop_records",
     "PC_STAGES",
+    "UserPerceivedLatencyView",
+    "UPL_MEASURES",
+    "extract_user_perceived_latency",
 ]
 
 # Legend name of the receive_ms layer in the latency plots (#58). Only direct TCP readers write
@@ -624,6 +628,101 @@ def extract_end_to_end_temporal_quality(ds: DataStore, *, label_source: str = "r
     )
 
 
+# ── User-perceived latency (#63) ──────────────────────────────────────────────────────────────
+
+@dataclass
+class UserPerceivedLatencyView(View):
+    """
+    User-perceived point cloud latency, per direction (#63): how old the picture on screen is,
+    against the synchronizer target. Terms (glossary of #63): oldest on screen (renderer
+    latency_max_ms, the highest display age), youngest on screen (renderer latency_ms, the lowest
+    arrival age), synchronizer target (synchronizer latency_ms).
+    """
+    name: ClassVar[str] = "user-perceived-latency"
+    default_filename: ClassVar[str] = "user-perceived-latency.pdf"
+    measures: pd.DataFrame  # sessiontime, sender, receiver, measure, value (one of UPL_MEASURES)
+    directions: List[Tuple[str, str]] = field(default_factory=list)  # (sender, receiver), in pane order
+
+
+# The measures of UserPerceivedLatencyView, in pane order: (measure, pane, unit).
+UPL_MEASURES = [
+    ("synchronizer target", "picture age", "ms"),
+    ("oldest on screen", "picture age", "ms"),
+    ("youngest on screen", "picture age", "ms"),
+    ("oldest on screen − synchronizer target", "oldest − target", "ms"),
+    ("spread", "spread", "ms"),                       # oldest − youngest on screen
+    ("rendered per second", "rendered", "per second"),
+]
+
+# Fewer periodic records per renderer than this means the log has only final stats records
+# (StatisticsConfig.interval < 0, the VR2Gather default): no time series to plot.
+_MIN_PERIODIC_RECORDS = 3
+
+
+def _over_tiles(records: List[Dict[str, Any]], field_name: str, how: str) -> pd.Series:
+    """Per time, the highest or lowest value of a field over the tiles, using each tile's latest value."""
+    per_tile = pd.DataFrame(records).pivot_table(index="sessiontime", columns="component_role", values=field_name, aggfunc="last")
+    return getattr(per_tile.ffill(), how)(axis=1)
+
+
+def extract_user_perceived_latency(ds: DataStore) -> UserPerceivedLatencyView:
+    """
+    Extract the user-perceived latency per direction (#63).
+
+    - Tiles: youngest and oldest on screen are both the highest over the tiles (a complete
+      picture is on screen only once its last tile has arrived); rendered per second the lowest.
+      All tiles are assumed to be shown: tile selection is not handled (never used so far).
+    - Oldest on screen − synchronizer target uses the target at the time of each renderer record.
+    - Known limitation: when the sender leaves before the scene ends, its last point cloud stays
+      on screen and oldest on screen keeps growing (cwi-dis/cwipc_unity#104).
+    - Quality switches (multi-quality tiles) are not marked yet.
+
+    :raises DataStoreError: for logs from before VR2Gather 1.4.7 (oldest on screen had another
+        meaning, #54), logs with only final stats records, or when no direction has point clouds.
+    """
+    engine.ensure(ds, "component_role")
+    roles = ds.roles()
+    if not all(has_new_latency_meanings(ds, role) for role in roles):
+        raise DataStoreError("user-perceived latency needs logs from VR2Gather 1.4.7 or later: before that, renderer latency_max_ms meant something else (#54)")
+    candidates = [(roles[0], roles[1]), (roles[1], roles[0])] if len(roles) == 2 else []
+    rows = []
+    directions = []
+    for sender, receiver in candidates:
+        renderers = [r for r in ds.data if str(r.get("component_role", "")).startswith(f"{receiver}.pc.renderer.") and "latency_max_ms" in r]
+        if not renderers:
+            continue
+        per_renderer = pd.Series([r["component_role"] for r in renderers]).value_counts()
+        if per_renderer.max() < _MIN_PERIODIC_RECORDS:
+            raise DataStoreError("user-perceived latency needs periodic stats records; this log has only final ones (set StatisticsConfig.interval >= 0)")
+        target_records = [r for r in ds.data if r.get("component_role") == f"{receiver}.synchronizer" and "latency_ms" in r]
+        if not target_records:
+            raise DataStoreError(f"{sender} → {receiver}: point clouds but no synchronizer records")
+        oldest = _over_tiles(renderers, "latency_max_ms", "max")
+        youngest = _over_tiles([r for r in renderers if "latency_ms" in r], "latency_ms", "max")
+        rendered = _over_tiles([r for r in renderers if "fps" in r], "fps", "min")
+        target = pd.Series({r["sessiontime"]: r["latency_ms"] for r in target_records}).sort_index()
+        target_at_oldest = pd.Series(np.interp(oldest.index, target.index, target.values), index=oldest.index)
+        series = {
+            "synchronizer target": target,
+            "oldest on screen": oldest,
+            "youngest on screen": youngest,
+            "oldest on screen − synchronizer target": oldest - target_at_oldest,
+            "spread": oldest - youngest.reindex(oldest.index).ffill(),
+            "rendered per second": rendered,
+        }
+        for measure, values in series.items():
+            values = values.dropna()
+            rows.append(pd.DataFrame({"sessiontime": values.index, "value": values.values}).assign(sender=sender, receiver=receiver, measure=measure))
+        directions.append((sender, receiver))
+    if not directions:
+        raise DataStoreError(f"{ds.filename}: no point clouds in any direction")
+    return UserPerceivedLatencyView(
+        description=ds.describe(), scenes=ds.scenes(),
+        measures=pd.concat(rows, ignore_index=True)[["sessiontime", "sender", "receiver", "measure", "value"]],
+        directions=directions,
+    )
+
+
 # ── Register extractors ────────────────────────────────────────────────────────
 
 LatencyView.register_extractor(extract_latencies)
@@ -635,3 +734,4 @@ ProgressView.register_extractor(extract_progress)
 VoiceView.register_extractor(extract_voice)
 GazeView.register_extractor(extract_gaze)
 EndToEndTemporalQualityView.register_extractor(extract_end_to_end_temporal_quality)
+UserPerceivedLatencyView.register_extractor(extract_user_perceived_latency)
