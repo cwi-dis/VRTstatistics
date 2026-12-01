@@ -113,6 +113,62 @@ def _plot_dataframe(dataframe: pd.DataFrame, *, title: Optional[str]=None, nosho
     return plot
 
 
+# Lines that lie close together hide each other, mostly through frame-to-frame jitter (#61).
+# So noisy lines are drawn as a rolling median, with the raw values faint behind them; the
+# first line is drawn widest and underneath, later ones thinner on top.
+SMOOTHING_WINDOW = "1s"
+_RAW_ALPHA = 0.2
+_RAW_LINEWIDTH = 0.6
+_WIDEST, _THINNEST = 2.6, 0.9
+
+
+def _plot_smoothed(ax: Axes, dataframe: pd.DataFrame, columns: List[str], *, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, x: str = "sessiontime") -> None:
+    """
+    Add columns of a dataframe to ax as smoothed lines with the raw values faint behind them
+    (#61). Columns are drawn in the given order: the first widest and underneath. Only the
+    smoothed lines get a legend entry. Rows where a column has no value are skipped for that
+    column, so columns from different records can share one dataframe.
+    """
+    n = len(columns)
+    if colors is None:
+        colors = [f"C{i}" for i in range(n)]
+    if labels is None:
+        labels = columns
+    for i, (column, color, label) in enumerate(zip(columns, colors, labels)):
+        _plot_one_smoothed(ax, dataframe[x], dataframe[column], color=color, width=_smoothed_width(i, n), label=label)
+
+
+def _smoothed_width(i: int, n: int) -> float:
+    """Line width of the i-th of n smoothed lines: the first widest (#61)."""
+    return _WIDEST - (_WIDEST - _THINNEST) * i / max(n - 1, 1)
+
+
+def _plot_one_smoothed(ax: Axes, times: pd.Series, values: pd.Series, *, color: Any, width: float, label: str, linestyle: str = "-") -> None:
+    """One line of _plot_smoothed(): raw values faint, rolling median on top (#61)."""
+    data = pd.DataFrame({"t": times.values, "v": values.values}).dropna().sort_values("t")
+    if data.empty:
+        return
+    smoothed = data.set_index(pd.to_timedelta(data["t"], unit="s"))["v"].rolling(SMOOTHING_WINDOW, center=True).median()
+    ax.plot(data["t"], data["v"], color=color, alpha=_RAW_ALPHA, linewidth=_RAW_LINEWIDTH, linestyle=linestyle, label="_nolegend_")
+    ax.plot(data["t"], smoothed.values, color=color, linewidth=width, linestyle=linestyle, label=label)
+
+
+def _plot_smoothed_dataframe(dataframe: pd.DataFrame, columns: List[str], *, title: Optional[str] = None, descr: Optional[str] = None, figsize: Optional[Tuple[float, float]] = None, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, ax: Optional[Axes] = None) -> Axes:
+    """Like _plot_dataframe, but with _plot_smoothed() lines (#61)."""
+    if dataframe.empty:
+        raise DataStoreError("dataframe is empty, nothing to plot")
+    if ax is None:
+        _, ax = pyplot.subplots(figsize=figsize)
+    _plot_smoothed(ax, dataframe, columns, colors=colors, labels=labels)
+    if descr:
+        props = dict(boxstyle='round', facecolor='wheat', alpha=0.5)
+        ax.text(0.98, 0.98, descr, transform=ax.transAxes, verticalalignment='top', horizontalalignment='right', fontsize='x-small', bbox=props)  # type: ignore
+    if title:
+        ax.set_title(title)
+    ax.legend(loc='upper left', fontsize='small')
+    return ax
+
+
 def _handle_color(handle) -> Optional[tuple]:
     """Extract normalised RGBA colour from a legend handle for comparison."""
     try:
@@ -254,24 +310,31 @@ def _apply_style(ax: Axes, style: PlotStyle, *, reverse_legend: bool = False, ca
 # Pure plot creation: always renders everything (legend, description box, etc.).
 # No output control — use publish_plots() for saving/showing.
 
-def _render_resource(view: ResourceView, suffixes: Dict[str, str], scale: float, ylabel: str, title: str, style: PlotStyle) -> List[Axes]:
-    """
-    Render some ResourceConsumption columns of a ResourceView, converted to display units (#59).
-
-    suffixes maps a column suffix (".mem") to the legend text after the role name. The view's
-    data stays in the units VRTrunserver logs; only the plotted copy is scaled.
-    """
-    labels = {
+def _resource_labels(view: ResourceView, suffixes: Dict[str, str]) -> Dict[str, str]:
+    """Columns of a ResourceView ending in one of suffixes, mapped to "<role><text>"."""
+    return {
         c: f"{c[:-len(suffix)]}{text}"
         for c in view.resources.columns
         for suffix, text in suffixes.items()
         if c != 'sessiontime' and c.endswith(suffix)
     }
+
+
+def _render_resource(view: ResourceView, labels: Dict[str, str], scale: float, ylabel: str, title: str, style: PlotStyle, *, smoothed: bool = True, ax: Optional[Axes] = None) -> List[Axes]:
+    """
+    Render some ResourceConsumption columns of a ResourceView, converted to display units (#59).
+
+    labels maps a column to its legend text. The view's data stays in the units VRTrunserver
+    logs; only the plotted copy is scaled. Noisy measures are drawn smoothed (#61).
+    """
     df = view.resources[['sessiontime'] + list(labels)].rename(columns=labels)
     for column in labels.values():
         df[column] = df[column] * scale
-    actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(df, noshow=True, title=title, x="sessiontime", fields=list(labels.values()), descr=view.description, plotargs=actual_plotargs)
+    if smoothed:
+        ax = _plot_smoothed_dataframe(df, list(labels.values()), title=title, descr=view.description, figsize=style.figsize, ax=ax)
+    else:
+        actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
+        ax = _plot_dataframe(df, noshow=True, title=title, x="sessiontime", fields=list(labels.values()), descr=view.description, plotargs=actual_plotargs)
     _, top = ax.get_ylim()
     ax.set_ylim(0, top * 1.5)
     ax.set_xlabel("Session time (s)")
@@ -286,7 +349,7 @@ def render_resource_cpu(view: ResourceView, *, title: str="CPU usage", style: Pl
     Render CPU usage from a ResourceView: psutil cpu_percent() of the player process, in % of
     one core (so it can exceed 100). Other processes, such as the WebRTC peer, are not included.
     """
-    return _render_resource(view, {".cpu": ""}, 1, "CPU (% of one core)", title, style)
+    return _render_resource(view, _resource_labels(view, {".cpu": ""}), 1, "CPU (% of one core)", title, style)
 
 
 def render_resource_mem(view: ResourceView, *, title: str="Memory usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
@@ -296,18 +359,31 @@ def render_resource_mem(view: ResourceView, *, title: str="Memory usage", style:
     "Commit size" in Task Manager); on macOS and Linux it is the virtual memory size, which means
     something else (and is huge on macOS).
     """
-    return _render_resource(view, {".mem": ""}, 1e-9, "Memory (GB, committed)", title, style)
+    return _render_resource(view, _resource_labels(view, {".mem": ""}), 1e-9, "Memory (GB, committed)", title, style, smoothed=False)
 
 
 def render_resource_bandwidth(view: ResourceView, *, title: str="Bandwidth usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
     """
     Render bandwidth usage from a ResourceView, in Mbit/s. VRTrunserver logs bytes/s of the whole
     machine (psutil net_io_counters(), all interfaces), not of the player alone.
+
+    For bidirectional sessions one panel per direction, with the sender's sent and the receiver's
+    received bandwidth: the two measurements of the same traffic (#61).
     """
-    return _render_resource(
-        view, {".recv_bandwidth": " received", ".sent_bandwidth": " sent"}, 8e-6,
-        "Bandwidth (Mbit/s, whole machine)", title, style,
-    )
+    ylabel = "Bandwidth (Mbit/s, whole machine)"
+    if not view.directions:
+        labels = _resource_labels(view, {".recv_bandwidth": " received", ".sent_bandwidth": " sent"})
+        return _render_resource(view, labels, 8e-6, ylabel, title, style)
+    figsize = style.figsize or (6.4, 3.6 * len(view.directions))
+    fig, axs = pyplot.subplots(len(view.directions), 1, figsize=figsize, sharex=True, sharey=True)
+    for ax, (sender, receiver) in zip(axs, view.directions):
+        labels = {f"{sender}.sent_bandwidth": f"{sender} sent", f"{receiver}.recv_bandwidth": f"{receiver} received"}
+        _render_resource(view, labels, 8e-6, "Bandwidth (Mbit/s)", f"{title}, {sender} → {receiver}", style, ax=ax)
+    for ax in axs[:-1]:
+        ax.set_xlabel("")
+    fig.supylabel(ylabel)
+    fig.tight_layout()
+    return list(axs)
 
 
 def render_resources(view: ResourceView, *, style: PlotStyle=PlotStyle()) -> List[Axes]:
@@ -390,24 +466,23 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
         descr=view.description,
         plotargs=dict(kind="area", colormap="Paired", figsize=figsize) | style.plot_kwargs,
     )
-    latency_cols = ["synchronizer latency", "renderer latency", view.max_latency_column]
-    latency_colors = ["blue", "red", "yellow"]
-    if "voice latency" in view.end2end.columns:
-        latency_cols.append("voice latency")
-        latency_colors.append("green")
-    view.end2end.interpolate().plot(x="sessiontime", y=latency_cols, ax=ax, color=latency_colors)
+    # Drawn in this order, the first widest and underneath (#61): the synchronizer target,
+    # which "oldest on screen" should lie on, then the renderer lines, then voice. Gold rather
+    # than yellow, because faint yellow raw values are invisible on white.
+    lines = [
+        ("synchronizer latency", "blue"),
+        (view.max_latency_column, "gold"),
+        (view.min_latency_column, "red"),
+        ("voice latency", "green"),
+    ]
+    lines = [(column, color) for column, color in lines if column in view.end2end.columns]
+    _plot_smoothed(ax, view.end2end, [column for column, _ in lines], colors=[color for _, color in lines])
     if view.framedrops is not None:
         view.framedrops.plot(x='sessiontime', y=['PC Drop event'], marker='|', linestyle='None', color='red', ax=ax, zorder=4)
     if view.tileswitches is not None:
         view.tileswitches.plot(x='sessiontime', y=['Tile switch event'], marker='x', linestyle='None', color='blue', ax=ax, zorder=5)
-    max_latency = view.end2end["renderer latency"].max()
-    max_max_latency = view.end2end[view.max_latency_column].max()
-    max_sync_latency = view.end2end["synchronizer latency"].max()
-    max_latency = max(max_latency, max_max_latency, max_sync_latency)
-    if "voice latency" in view.end2end.columns:
-        max_voice_latency = view.end2end["voice latency"].max()
-        if not pd.isna(max_voice_latency):
-            max_latency = max(max_latency, max_voice_latency)
+    maxima = [view.end2end[column].max() for column, _ in lines]
+    max_latency = max((m for m in maxima if not pd.isna(m)), default=0)
     ax.set_ylim(0, max_latency * 1.1)  # auto-scale; _apply_style overrides top if ylim_top is set
     ax.set_xlim(left=0)
     pyplot.xlabel("Session time (s)")
@@ -418,9 +493,13 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
 
 
 def render_framerates(view: FramerateView, *, title: str="Frames per second", style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render frames-per-second from a FramerateView."""
-    actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(view.fps, noshow=True, title=title, x="sessiontime", descr=view.description, plotargs=actual_plotargs)
+    """
+    Render frames-per-second from a FramerateView. The stages lie on top of each other when all
+    is well, so they are drawn smoothed, in pipeline order, the first widest (#61).
+    """
+    columns = [c for c in view.fps.columns if c != 'sessiontime']
+    ax = _plot_smoothed_dataframe(view.fps, columns, title=title, descr=view.description, figsize=style.figsize)
+    ax.set_xlabel("Session time (s)")
     _apply_style(ax, style)
     apply_scene_shading(ax, view.scenes)
     return [ax]
@@ -635,7 +714,8 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
         apply_scene_shading(ax, view.scenes)
 
     def plot_lines(ax: Axes, table: pd.DataFrame, with_medium: bool) -> None:
-        for (sender, receiver, medium), line in table.groupby(["sender", "receiver", "medium"], sort=False):
+        groups = list(table.groupby(["sender", "receiver", "medium"], sort=False))
+        for i, ((sender, receiver, medium), line) in enumerate(groups):
             label = f"{view.labels[sender]} → {view.labels[receiver]}"
             if with_medium:
                 label += f" {medium}"
@@ -643,8 +723,9 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
                 statistic = line["statistic"].iloc[0] if "statistic" in line else ""
                 if statistic:
                     label += f" ({statistic})"
-            ax.plot(line["sessiontime"], line["value"], color=view.role_colors[sender],
-                    linestyle=linestyles[medium], linewidth=0.8, label=label)
+            # Smoothed, first group widest (#61).
+            _plot_one_smoothed(ax, line["sessiontime"], line["value"], color=view.role_colors[sender],
+                               width=_smoothed_width(i, len(groups)), label=label, linestyle=linestyles[medium])
         ax.legend()
 
     plot_lines(axes[0], view.latency, True)

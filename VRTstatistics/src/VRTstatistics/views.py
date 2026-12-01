@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Type
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Type
 import pandas as pd
 
 from .datastore import DataStore, DataStoreError
@@ -128,8 +128,10 @@ class LatencyView(View):
     end2end: pd.DataFrame
     framedrops: Optional[pd.DataFrame] = None
     tileswitches: Optional[pd.DataFrame] = None
-    # Column of end2end with renderer latency_max_ms: its name depends on its meaning (#54).
+    # Columns of end2end with renderer latency_max_ms and latency_ms: their names depend on the
+    # meanings in the log (#54, #61).
     max_latency_column: str = "max renderer latency"
+    min_latency_column: str = "renderer latency"
 
 
 @dataclass
@@ -150,6 +152,8 @@ class ResourceView(View):
     name: ClassVar[str] = "resources"
     default_filename: ClassVar[str] = "resources.pdf"
     resources: pd.DataFrame
+    # (sending role, receiving role) per direction, for bidirectional sessions only (#61).
+    directions: List[Tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -211,11 +215,14 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
     )
     area = area_filter(area)
 
-    # Old logs keep their old label, so a re-plot gives the published figure (#54).
-    max_latency_column = "oldest on screen" if has_new_latency_meanings(ds, receiver) else "max renderer latency"
+    # Old logs keep their old labels, so a re-plot gives the published figure (#54, #61).
+    if has_new_latency_meanings(ds, receiver):
+        max_latency_column, min_latency_column = "oldest on screen", "youngest on screen"
+    else:
+        max_latency_column, min_latency_column = "max renderer latency", "renderer latency"
     end2end_filter = (
         TileCombiner(f"{receiver}.synchronizer.latency_ms", "synchronizer latency", "max", combined=True) +
-        TileCombiner(f"{receiver}.pc.renderer.*.latency_ms", "renderer latency", "min", combined=True) +
+        TileCombiner(f"{receiver}.pc.renderer.*.latency_ms", min_latency_column, "min", combined=True) +
         TileCombiner(f"{receiver}.pc.renderer.*.latency_max_ms", max_latency_column, "max", combined=True) +
         TileCombiner(f"{receiver}.voice.renderer.latency_ms", "voice latency", "mean", combined=True, optional=True)
     )
@@ -256,6 +263,7 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         framedrops=framedrops,
         tileswitches=tileswitches,
         max_latency_column=max_latency_column,
+        min_latency_column=min_latency_column,
     )
 
 
@@ -300,7 +308,13 @@ def extract_resources(ds: DataStore) -> ResourceView:
         fields=['sessiontime', 'role.=cpu', 'role.=mem', 'role.=recv_bandwidth', 'role.=sent_bandwidth']
     )
     resources = dataFilter(resources)
-    return ResourceView(description=ds.describe(), scenes=ds.scenes(), resources=resources)
+    # Bidirectional: both roles show the other's point cloud (#61).
+    roles = ds.roles()
+    showing = {str(r.get("component_role", "")).split(".pc.renderer.")[0] for r in ds.data if ".pc.renderer." in str(r.get("component_role", ""))}
+    directions: List[Tuple[str, str]] = []
+    if len(roles) == 2 and set(roles) <= showing:
+        directions = [(roles[0], roles[1]), (roles[1], roles[0])]
+    return ResourceView(description=ds.describe(), scenes=ds.scenes(), resources=resources, directions=directions)
 
 
 def extract_framerates(ds: DataStore) -> FramerateView:
