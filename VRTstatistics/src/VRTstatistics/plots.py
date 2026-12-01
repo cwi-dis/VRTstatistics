@@ -21,6 +21,7 @@ from .views import (
     extract_latencies, extract_latencies_per_tile, extract_resources,
     extract_framerates, extract_pointcounts, extract_progress,
     extract_voice, extract_gaze, TCP_TRANSFER_LABEL, PC_STAGES,
+    UserPerceivedLatencyView, UPL_MEASURES,
 )
 
 
@@ -806,6 +807,59 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
     return axes
 
 
+def render_user_perceived_latency(view: UserPerceivedLatencyView, *, title: str = "User-perceived latency", style: PlotStyle = PlotStyle()) -> List[Axes]:
+    """
+    Render a UserPerceivedLatencyView (#63): per direction a column of four panes: picture age
+    (synchronizer target, oldest and youngest on screen), oldest − target, spread (oldest −
+    youngest), and point clouds rendered per second. Each row has the same y range in all
+    directions, so they can be compared at a glance.
+    """
+    panes = list(dict.fromkeys(pane for _, pane, _ in UPL_MEASURES))
+    units = {pane: unit for _, pane, unit in UPL_MEASURES}
+    ylabels = {"picture age": "Picture age (ms)", "oldest − target": "oldest − target\n(ms)",
+               "spread": "oldest − youngest\n(ms)", "rendered": "rendered\n(per second)"}
+    # The target widest and underneath: oldest on screen should lie on it (#61).
+    lines = {"synchronizer target": "blue", "oldest on screen": "gold", "youngest on screen": "red"}
+    n = len(view.directions)
+    figsize = style.figsize or (6.5 * n, 9)
+    fig, axs = pyplot.subplots(len(panes), n, figsize=figsize, sharex=True, sharey="row", squeeze=False,
+                               gridspec_kw={"height_ratios": [3] + [1] * (len(panes) - 1)})
+    for col, (sender, receiver) in enumerate(view.directions):
+        mine = view.measures[(view.measures["sender"] == sender) & (view.measures["receiver"] == receiver)]
+
+        def values(measure: str) -> pd.DataFrame:
+            return mine[mine["measure"] == measure]
+
+        ax = axs[0][col]
+        for i, (measure, color) in enumerate(lines.items()):
+            v = values(measure)
+            _plot_one_smoothed(ax, v["sessiontime"], v["value"], statistic="median", color=color,
+                               width=_smoothed_width(i, len(lines)), label=measure)
+        ax.set_title(f"{sender} → {receiver}")
+        ax.legend(loc="lower right", fontsize="small")
+        ax.set_ylim(bottom=0)
+        for row, (measure, color, statistic) in enumerate([
+            ("oldest on screen − synchronizer target", "black", "median"),
+            ("spread", "purple", "median"),
+            ("rendered per second", "tab:green", "mean"),  # a rate: time-weighted mean (#61)
+        ], start=1):
+            v = values(measure)
+            _plot_one_smoothed(axs[row][col], v["sessiontime"], v["value"], statistic=statistic, color=color, width=1.5, label=measure)
+        axs[1][col].axhline(0, color="gray", linewidth=0.8)
+        axs[-1][col].set_xlabel("Session time (s)")
+        for row, pane in enumerate(panes):
+            # Scene names only in the top pane: the panes below share its x axis.
+            apply_scene_shading(axs[row][col], view.scenes, labels=None if row == 0 else (lambda name: ""))
+            if col == 0:
+                axs[row][col].set_ylabel(ylabels.get(pane, f"{pane} ({units[pane]})"), fontsize="small" if row else None)
+    props = dict(boxstyle='round', facecolor='wheat', alpha=0.5)
+    axs[0][-1].text(0.98, 0.98, view.description, transform=axs[0][-1].transAxes, verticalalignment='top',
+                    horizontalalignment='right', fontsize='x-small', bbox=props)
+    fig.suptitle(title)
+    fig.tight_layout()
+    return [ax for row in axs for ax in row]
+
+
 LatencyView.register_renderer(render_latencies)
 LatencyPerTileView.register_renderer(render_latencies_per_tile)
 ResourceView.register_renderer(render_resources)
@@ -815,3 +869,4 @@ ProgressView.register_renderer(render_progress)
 VoiceView.register_renderer(render_voice)
 GazeView.register_renderer(render_gaze)
 EndToEndTemporalQualityView.register_renderer(render_end_to_end_temporal_quality)
+UserPerceivedLatencyView.register_renderer(render_user_perceived_latency)
