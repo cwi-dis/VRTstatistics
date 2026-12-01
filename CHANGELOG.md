@@ -18,6 +18,7 @@ combined.json format version scheme).
 - Dropped frames: a strip under the latency plot with drops per second per stage, on by default for logs from VR2Gather 1.4.7 on; dropped panel also shows skipped frames (#53)
 - Dash writers got tile numbers one too low (`pc.writer.-1`); re-ingest Dash runs (#62)
 - `checks.report_frame_accounting()`: per direction and tile, the frames each point cloud stage handled and why frames were lost between stages, for checker scripts (#57)
+- More checks for checker scripts: `check_drops`, `check_unaccounted` (frame accounting above a threshold), `check_unused`, `check_unity_logs`; `frame_accounting()` returns the funnel as data (#53, #57)
 
 ## [1.4.6] — 2026-11-25
 
