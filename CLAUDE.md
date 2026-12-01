@@ -121,7 +121,7 @@ The `Annotator` examines structure records early in each log to identify pipelin
 - `receiver.synchronizer`
 - `receiver.voice.reader` / `receiver.voice.decoder` / `receiver.voice.preparer` / `receiver.voice.renderer`
 
-`{tile}` is a zero-based integer, or `all` for protocols (SocketIO, TCPReflector) that use a single reader/writer for all tiles.
+`{tile}` is a zero-based integer. Socket.io and TCP reflector logs from before VR2Gather 1.4.7 (cwi-dis/VR2Gather#424) have one reader/writer record for all tiles; those get `all` instead (#52).
 
 ### Annotators
 

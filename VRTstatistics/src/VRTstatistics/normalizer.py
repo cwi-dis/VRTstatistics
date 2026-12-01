@@ -53,6 +53,8 @@ class SessionNormalizer:
     def __init__(self, datastores: List[Tuple[str, DataStore]], output: DataStore) -> None:
         self._inputs = datastores
         self._output = output
+        # Roles already warned about old-style socket.io/TCP reflector records (#52).
+        self._warned_old_style: set[str] = set()
 
     def normalize(self) -> bool:
         if not self._inputs:
@@ -232,12 +234,14 @@ class SessionNormalizer:
         info.component_map[encoder] = f"{role}.pc.encoder"
 
         writers = [r for r in by_component[writer_umbrella] if "pusher" in r]
-        if protocol in ("socketio", "tcpreflector"):
-            info.component_map[writer_umbrella] = f"{role}.pc.writer.all"
-        elif writers:
+        if writers:
             for wr in writers:
                 tile = wr["tile"] - 1 if "tile" in wr else wr.get("stream", 0)
                 info.component_map[wr["pusher"]] = f"{role}.pc.writer.{tile}"
+        elif protocol in ("socketio", "tcpreflector"):
+            # Backward compatibility, see _warn_old_style().
+            self._warn_old_style(role)
+            info.component_map[writer_umbrella] = f"{role}.pc.writer.all"
         else:
             info.component_map[writer_umbrella] = f"{role}.pc.writer.0"
 
@@ -245,6 +249,25 @@ class SessionNormalizer:
         if self.verbose:
             print(f"{role}: self pc pipeline found: grabber={grabber}, encoder={encoder}, nTiles={setup[0]}")
         return setup
+
+    def _warn_old_style(self, role: str) -> None:
+        """
+        Backward compatibility for logs from before cwi-dis/VR2Gather#424 (commit 77784a179,
+        first released in VR2Gather 1.4.7): the socket.io and TCP reflector readers and writers
+        wrote one stats record for all streams together, without per-stream `pull_thread` and
+        `pusher` records. Those logs get one role for all tiles, `<role>.pc.reader.all` and
+        `<role>.pc.writer.all`, instead of per-tile roles. The `.all` branches and this method can
+        go when such logs (the 2025 experiments, tests with VR2Gather 1.4.6 or older) no longer
+        need analysing (#52).
+        """
+        if role in self._warned_old_style:
+            return
+        self._warned_old_style.add(role)
+        print(
+            f"Warning: {role}: old-style socket.io/TCP reflector stats records (before VR2Gather#424): "
+            "reader and writer mapped to .all, no per-tile roles",
+            file=sys.stderr,
+        )
 
     def _discover_other_pc(
         self, role: str, pipeline: str, by_component: Dict[str, List[DataStoreRecord]], info: _RoleInfo
@@ -265,12 +288,14 @@ class SessionNormalizer:
                 break
 
         readers = [r for r in by_component[reader_umbrella] if "pull_thread" in r]
-        if "SocketIOReader" in reader_umbrella or "TCPReflectorReader" in reader_umbrella:
-            info.component_map[reader_umbrella] = f"{role}.pc.reader.all"
-        elif readers:
+        if readers:
             for rr in readers:
                 tile = rr["tile"] - 1 if "Sub" in reader_umbrella else rr["tile"]
                 info.component_map[rr["pull_thread"]] = f"{role}.pc.reader.{tile}"
+        elif "SocketIOReader" in reader_umbrella or "TCPReflectorReader" in reader_umbrella:
+            # Backward compatibility, see _warn_old_style().
+            self._warn_old_style(role)
+            info.component_map[reader_umbrella] = f"{role}.pc.reader.all"
         else:
             info.component_map[reader_umbrella] = f"{role}.pc.reader.0"
 

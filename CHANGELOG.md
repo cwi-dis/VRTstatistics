@@ -9,6 +9,8 @@ combined.json format version scheme).
 
 ## [unreleased]
 
+- socket.io and TCP reflector get per-tile reader and writer roles, like the other transports; logs from before VR2Gather 1.4.7 keep `.all`, with a warning (#52)
+
 ## [1.4.6] — 2026-11-25
 
 - Generic analysis code from TrolleyExperiment is now part of VRTstatistics: views `voice-activity`, `gaze` and `end-to-end-temporal-quality`, `VRTstatistics.checks` for post-session checker scripts, `DataStore` helpers for roles, role labels and colours, scenes, referenced files, orchestrator time and app versions, and per-experiment analysis modules loaded with `--module` (#39, #41, #32, #35, cwi-dis/VR2Gather#373)
