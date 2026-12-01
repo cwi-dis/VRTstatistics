@@ -17,6 +17,7 @@ combined.json format version scheme).
 - Line plots readable when lines overlap: 1 s median lines with faint raw data, widest line underneath; "youngest on screen" for renderer latency in new logs; bandwidth per direction for bidirectional sessions (#61)
 - Dropped frames: a strip under the latency plot with drops per second per stage, on by default for logs from VR2Gather 1.4.7 on; dropped panel also shows skipped frames (#53)
 - Dash writers got tile numbers one too low (`pc.writer.-1`); re-ingest Dash runs (#62)
+- `checks.report_frame_accounting()`: per direction and tile, the frames each point cloud stage handled and why frames were lost between stages, for checker scripts (#57)
 
 ## [1.4.6] — 2026-11-25
 
