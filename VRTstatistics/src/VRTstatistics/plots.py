@@ -254,40 +254,60 @@ def _apply_style(ax: Axes, style: PlotStyle, *, reverse_legend: bool = False, ca
 # Pure plot creation: always renders everything (legend, description box, etc.).
 # No output control — use publish_plots() for saving/showing.
 
-def render_resource_cpu(view: ResourceView, *, title: str="CPU usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render CPU usage from a ResourceView."""
-    cpu_cols = [c for c in view.resources.columns if c != 'sessiontime' and c.endswith('.cpu')]
+def _render_resource(view: ResourceView, suffixes: Dict[str, str], scale: float, ylabel: str, title: str, style: PlotStyle) -> List[Axes]:
+    """
+    Render some ResourceConsumption columns of a ResourceView, converted to display units (#59).
+
+    suffixes maps a column suffix (".mem") to the legend text after the role name. The view's
+    data stays in the units VRTrunserver logs; only the plotted copy is scaled.
+    """
+    labels = {
+        c: f"{c[:-len(suffix)]}{text}"
+        for c in view.resources.columns
+        for suffix, text in suffixes.items()
+        if c != 'sessiontime' and c.endswith(suffix)
+    }
+    df = view.resources[['sessiontime'] + list(labels)].rename(columns=labels)
+    for column in labels.values():
+        df[column] = df[column] * scale
     actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(view.resources, noshow=True, title=title, x="sessiontime", fields=cpu_cols, descr=view.description, plotargs=actual_plotargs)
+    ax = _plot_dataframe(df, noshow=True, title=title, x="sessiontime", fields=list(labels.values()), descr=view.description, plotargs=actual_plotargs)
     _, top = ax.get_ylim()
     ax.set_ylim(0, top * 1.5)
+    ax.set_xlabel("Session time (s)")
+    ax.set_ylabel(ylabel)
     _apply_style(ax, style)
     apply_scene_shading(ax, view.scenes)
     return [ax]
+
+
+def render_resource_cpu(view: ResourceView, *, title: str="CPU usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
+    """
+    Render CPU usage from a ResourceView: psutil cpu_percent() of the player process, in % of
+    one core (so it can exceed 100). Other processes, such as the WebRTC peer, are not included.
+    """
+    return _render_resource(view, {".cpu": ""}, 1, "CPU (% of one core)", title, style)
 
 
 def render_resource_mem(view: ResourceView, *, title: str="Memory usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render memory usage from a ResourceView."""
-    mem_cols = [c for c in view.resources.columns if c != 'sessiontime' and c.endswith('.mem')]
-    actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(view.resources, noshow=True, title=title, x="sessiontime", fields=mem_cols, descr=view.description, plotargs=actual_plotargs)
-    _, top = ax.get_ylim()
-    ax.set_ylim(0, top * 1.5)
-    _apply_style(ax, style)
-    apply_scene_shading(ax, view.scenes)
-    return [ax]
+    """
+    Render memory usage from a ResourceView, in GB. The field is psutil memory_info().vms of the
+    player process. On Windows that is PagefileUsage, the commit charge (private committed memory,
+    "Commit size" in Task Manager); on macOS and Linux it is the virtual memory size, which means
+    something else (and is huge on macOS).
+    """
+    return _render_resource(view, {".mem": ""}, 1e-9, "Memory (GB, committed)", title, style)
 
 
 def render_resource_bandwidth(view: ResourceView, *, title: str="Bandwidth usage", style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render bandwidth usage from a ResourceView."""
-    bw_cols = [c for c in view.resources.columns if c != 'sessiontime' and (c.endswith('.recv_bandwidth') or c.endswith('.sent_bandwidth'))]
-    actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(view.resources, noshow=True, title=title, x="sessiontime", fields=bw_cols, descr=view.description, plotargs=actual_plotargs)
-    _, top = ax.get_ylim()
-    ax.set_ylim(0, top * 1.5)
-    _apply_style(ax, style)
-    apply_scene_shading(ax, view.scenes)
-    return [ax]
+    """
+    Render bandwidth usage from a ResourceView, in Mbit/s. VRTrunserver logs bytes/s of the whole
+    machine (psutil net_io_counters(), all interfaces), not of the player alone.
+    """
+    return _render_resource(
+        view, {".recv_bandwidth": " received", ".sent_bandwidth": " sent"}, 8e-6,
+        "Bandwidth (Mbit/s, whole machine)", title, style,
+    )
 
 
 def render_resources(view: ResourceView, *, style: PlotStyle=PlotStyle()) -> List[Axes]:
