@@ -130,6 +130,7 @@ SMOOTHING_WINDOW = "1s"
 _RAW_ALPHA = 0.2
 _RAW_LINEWIDTH = 0.6
 _WIDEST, _THINNEST = 2.6, 0.9
+_E2E_LINE_WIDTH = 1.6  # end-to-end-temporal-quality: one width for all directions
 
 
 def _plot_smoothed(ax: Axes, dataframe: pd.DataFrame, columns: List[str], *, statistic: str, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, x: str = "sessiontime") -> None:
@@ -780,8 +781,7 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
         apply_scene_shading(ax, view.scenes)
 
     def plot_lines(ax: Axes, table: pd.DataFrame, with_medium: bool) -> None:
-        groups = list(table.groupby(["sender", "receiver", "medium"], sort=False))
-        for i, ((sender, receiver, medium), line) in enumerate(groups):
+        for (sender, receiver, medium), line in table.groupby(["sender", "receiver", "medium"], sort=False):
             label = f"{view.labels[sender]} → {view.labels[receiver]}"
             if with_medium:
                 label += f" {medium}"
@@ -789,9 +789,11 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
                 statistic = line["statistic"].iloc[0] if "statistic" in line else ""
                 if statistic:
                     label += f" ({statistic})"
-            # Smoothed, first group widest (#61).
+            # Smoothed (#61), all the same width: directions are peers, told apart by colour,
+            # media by line style. Different widths are only for lines of one direction that
+            # should coincide, as in latency-contributions.
             _plot_one_smoothed(ax, line["sessiontime"], line["value"], statistic="median" if with_medium else "mean", color=view.role_colors[sender],
-                               width=_smoothed_width(i, len(groups)), label=label, linestyle=linestyles[medium])
+                               width=_E2E_LINE_WIDTH, label=label, linestyle=linestyles[medium])
         ax.legend()
 
     plot_lines(axes[0], view.latency, True)
