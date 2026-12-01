@@ -23,6 +23,8 @@ __all__ = [
     "extract_progress",
     "TCP_TRANSFER_LABEL",
     "has_new_latency_meanings",
+    "has_drop_records",
+    "PC_STAGES",
 ]
 
 # Legend name of the receive_ms layer in the latency plots (#58). Only direct TCP readers write
@@ -59,6 +61,44 @@ def has_new_latency_meanings(ds: DataStore, role: str) -> bool:
     except ValueError:
         return False
     return release >= (1, 4, 7)
+
+
+def has_drop_records(ds: DataStore) -> bool:
+    """
+    Whether a log has the drop reporting of cwi-dis/VR2Gather#457 (VR2Gather 1.4.7): one record
+    per dropped frame (`drop=1, reason=…`), and the preparers' catch-up skips as `fps_skipped`
+    instead of `fps_dropped` (#53).
+
+    Recognised by `fps_skipped` in the point cloud preparer records, or by any drop record. Not
+    by drop records alone: a new log without any drops has none.
+    """
+    for record in ds.data:
+        if record.get("drop") == 1:
+            return True
+        if "fps_skipped" in record and str(record.get("component", "")).startswith("AsyncPointCloudPreparer"):
+            return True
+    return False
+
+
+# Point cloud stages of a media path, in pipeline order: (side, role part, name shown) (#53).
+PC_STAGES = [
+    ("sender", "pc.grabber", "capturer"),
+    ("sender", "pc.encoder", "encoder"),
+    ("sender", "pc.writer", "transmitter"),
+    ("receiver", "pc.reader", "receiver"),
+    ("receiver", "pc.decoder", "decoder"),
+    ("receiver", "pc.preparer", "preparer"),
+    ("receiver", "pc.renderer", "renderer"),
+]
+
+
+def _pc_stage(component_role: str, sender: str, receiver: str) -> Optional[str]:
+    """The PC_STAGES name of a component role on the media path from sender to receiver, or None."""
+    for side, part, name in PC_STAGES:
+        prefix = f"{sender if side == 'sender' else receiver}.{part}"
+        if component_role == prefix or component_role.startswith(prefix + "."):
+            return name
+    return None
 
 
 @dataclass
@@ -126,12 +166,14 @@ class LatencyView(View):
     required_annotation: ClassVar[str] = "media_path"
     area: pd.DataFrame
     end2end: pd.DataFrame
-    framedrops: Optional[pd.DataFrame] = None
+    framedrops: Optional[pd.DataFrame] = None  # Old logs: "PC Drop event" per record with fps_dropped > 0
     tileswitches: Optional[pd.DataFrame] = None
     # Columns of end2end with renderer latency_max_ms and latency_ms: their names depend on the
     # meanings in the log (#54, #61).
     max_latency_column: str = "max renderer latency"
     min_latency_column: str = "renderer latency"
+    # New logs: one row per dropped frame of the media path: sessiontime, stage, reason (#53).
+    drops: Optional[pd.DataFrame] = None
 
 
 @dataclass
@@ -184,8 +226,14 @@ class ProgressView(View):
     progress: pd.DataFrame
 
 
-def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tileswitches: bool = False) -> LatencyView:
-    """Extract latency contribution data from a DataStore."""
+def extract_latencies(ds: DataStore, *, show_framedrops: Optional[bool] = None, show_tileswitches: bool = False) -> LatencyView:
+    """
+    Extract latency contribution data from a DataStore.
+
+    show_framedrops: None (the default) shows dropped frames for logs with drop records (#53)
+    and not for older logs, whose plots stay as they were. True also marks the old way for older
+    logs: a "PC Drop event" for every record with fps_dropped > 0.
+    """
     media_path = engine.ensure(ds, "media_path")
     sender = media_path["sender"]
     receiver = media_path["receiver"]
@@ -236,8 +284,20 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
     )
     end2end = end2end_filter(end2end)
 
+    new_drops = has_drop_records(ds)
+    if show_framedrops is None:
+        show_framedrops = new_drops
+    drops: Optional[pd.DataFrame] = None
+    if show_framedrops and new_drops:
+        rows = []
+        for r in ds.data:
+            if r.get("drop") == 1:
+                stage = _pc_stage(str(r.get("component_role", "")), sender, receiver)
+                if stage is not None:
+                    rows.append({"sessiontime": r["sessiontime"], "stage": stage, "reason": r.get("reason", "unknown")})
+        drops = pd.DataFrame(rows, columns=["sessiontime", "stage", "reason"])
     framedrops: Optional[pd.DataFrame] = None
-    if show_framedrops:
+    if show_framedrops and not new_drops:
         framedrops_df = ds.get_dataframe(fields=['component', 'sessiontime', 'fps_dropped'])
         framedrops_df = framedrops_df[framedrops_df['fps_dropped'] > 0].copy()
         if framedrops_df.shape[0] > 0:
@@ -264,6 +324,7 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         tileswitches=tileswitches,
         max_latency_column=max_latency_column,
         min_latency_column=min_latency_column,
+        drops=drops,
     )
 
 
@@ -344,6 +405,7 @@ def extract_framerates(ds: DataStore) -> FramerateView:
     )
     fps = fps_filter(fps)
 
+    new_drops = has_drop_records(ds)
     fps_dropped_filter = (
         TileCombiner(f"{sender}.voice.grabber.fps_dropped", "voice capturer dropped", "min", combined=True, optional=True) +
         TileCombiner(f"{sender}.voice.encoder.fps_dropped", "voice encoder dropped", "min", combined=True, optional=True) +
@@ -353,11 +415,14 @@ def extract_framerates(ds: DataStore) -> FramerateView:
         TileCombiner(f"{sender}.pc.encoder.fps_dropped", "encoders dropped", "sum", combined=True) +
         TileCombiner(f"{receiver}.pc.reader.*.fps_dropped", "receivers dropped", "sum", combined=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.fps_dropped", "decoders dropped", "sum", combined=True) +
-        TileCombiner(f"{receiver}.pc.preparer.*.fps_dropped", "preparers dropped", "sum", combined=True)
+        # Before cwi-dis/VR2Gather#457 the preparers' fps_dropped were catch-up skips (#53).
+        TileCombiner(f"{receiver}.pc.preparer.*.fps_dropped", "preparers dropped" if new_drops else "preparers dropped (skips)", "sum", combined=True) +
+        TileCombiner(f"{receiver}.pc.preparer.*.fps_skipped", "preparers skipped", "sum", combined=True, optional=True) +
+        TileCombiner(f"{receiver}.voice.preparer.fps_skipped", "voice preparer skipped", "sum", combined=True, optional=True)
     )
     fps_dropped = ds.get_dataframe(
-        predicate='component_role and "fps_dropped" in record',
-        fields=['sessiontime', 'component_role.=fps_dropped']
+        predicate='component_role and ("fps_dropped" in record or "fps_skipped" in record)',
+        fields=['sessiontime', 'component_role.=fps_dropped', 'component_role.=fps_skipped']
     )
     fps_dropped = fps_dropped_filter(fps_dropped)
 

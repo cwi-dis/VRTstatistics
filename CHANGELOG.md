@@ -15,6 +15,7 @@ combined.json format version scheme).
 - `DataStore.versions()` includes `render_pipeline` (BIRP/URP), "unknown" for older logs (#55)
 - Latency plots of logs from VR2Gather 1.4.7 on: "oldest on screen" for the new `latency_max_ms` (display age), voice latency without "(mean)"; older logs keep their old labels, so re-plots match published figures (#54)
 - Line plots readable when lines overlap: 1 s median lines with faint raw data, widest line underneath; "youngest on screen" for renderer latency in new logs; bandwidth per direction for bidirectional sessions (#61)
+- Dropped frames: a strip under the latency plot with drops per second per stage, on by default for logs from VR2Gather 1.4.7 on; dropped panel also shows skipped frames (#53)
 
 ## [1.4.6] — 2026-11-25
 

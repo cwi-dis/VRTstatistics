@@ -9,6 +9,8 @@ import matplotlib.patches as mpatches
 import pandas as pd
 import matplotlib.pyplot as pyplot
 from matplotlib.backends.backend_pdf import PdfPages
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+import numpy as np
 
 from .datastore import DataStore, DataStoreError, Predicate
 from .analyze import DataFrameFilter, TileCombiner, SessionTimeFilter
@@ -18,7 +20,7 @@ from .views import (
     EndToEndTemporalQualityView, CONTINUITY_MEASURES,
     extract_latencies, extract_latencies_per_tile, extract_resources,
     extract_framerates, extract_pointcounts, extract_progress,
-    extract_voice, extract_gaze, TCP_TRANSFER_LABEL,
+    extract_voice, extract_gaze, TCP_TRANSFER_LABEL, PC_STAGES,
 )
 
 
@@ -507,7 +509,46 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
     pyplot.ylabel("Latency (ms)")
     _apply_style(ax, style, reverse_legend=True, capitalize_labels=True)
     apply_scene_shading(ax, view.scenes)
-    return [ax]
+    if view.drops is None:
+        return [ax]
+    if style.figsize is None:
+        ax.figure.set_figheight(ax.figure.get_figheight() * 1.3)
+    strip = _render_drop_strip(ax, view.drops, end=float(view.end2end["sessiontime"].max()))
+    apply_scene_shading(strip, view.scenes)
+    return [ax, strip]
+
+
+# Colours of the point cloud stages in the drop strip (#53), in views.PC_STAGES order.
+_STAGE_COLORS = dict(zip([name for _, _, name in PC_STAGES],
+                         ["tab:purple", "tab:green", "tab:pink", "tab:orange", "tab:brown", "tab:olive", "tab:red"]))
+
+
+def _render_drop_strip(ax: Axes, drops: pd.DataFrame, *, end: float) -> Axes:
+    """
+    Add a strip under ax with the dropped frames of the media path per second, stacked per
+    stage and reason (#53). With no drops it says so, so an empty strip can't be mistaken for
+    missing data.
+    """
+    strip = make_axes_locatable(ax).append_axes("bottom", size="22%", pad=0.45, sharex=ax)
+    ax.set_xlabel("")
+    strip.set_xlabel("Session time (s)")
+    strip.set_ylabel("dropped/s", fontsize="small")
+    if drops.empty:
+        strip.text(0.5, 0.5, "no frames dropped", transform=strip.transAxes, ha="center", va="center", fontsize="small")
+        strip.set_yticks([])
+        return strip
+    order = {name: i for i, (_, _, name) in enumerate(PC_STAGES)}
+    keys = sorted(set(zip(drops["stage"], drops["reason"])), key=lambda k: (order.get(k[0], 99), k[1]))
+    bins = np.arange(0, max(end, float(drops["sessiontime"].max())) + 1.0, 1.0)
+    bottom = np.zeros(len(bins) - 1)
+    for stage, reason in keys:
+        times = drops[(drops["stage"] == stage) & (drops["reason"] == reason)]["sessiontime"]
+        counts, _ = np.histogram(times, bins=bins)
+        strip.bar(bins[:-1], counts, width=1.0, bottom=bottom, align="edge", color=_STAGE_COLORS.get(stage, "gray"),
+                  label=f"{stage} ({reason}): {len(times)}")
+        bottom += counts
+    strip.legend(fontsize="x-small", loc="upper right")
+    return strip
 
 
 def render_framerates(view: FramerateView, *, title: str="Frames per second", style: PlotStyle=PlotStyle()) -> List[Axes]:
@@ -523,10 +564,16 @@ def render_framerates(view: FramerateView, *, title: str="Frames per second", st
     return [ax]
 
 
-def render_framerates_dropped(view: FramerateView, *, title: str="FPS dropped", style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render dropped-frames-per-second from a FramerateView."""
-    actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
-    ax = _plot_dataframe(view.fps_dropped, noshow=True, title=title, x="sessiontime", descr=view.description, plotargs=actual_plotargs)
+def render_framerates_dropped(view: FramerateView, *, title: str="Dropped and skipped frames per second", style: PlotStyle=PlotStyle()) -> List[Axes]:
+    """
+    Render dropped and skipped frames per second from a FramerateView: drops are frames lost
+    without anyone choosing to, skips are frames a preparer deliberately didn't use to catch up
+    (cwi-dis/VR2Gather#457, #53). Rates, so smoothed with a time-weighted mean (#61).
+    """
+    columns = [c for c in view.fps_dropped.columns if c != 'sessiontime']
+    ax = _plot_smoothed_dataframe(view.fps_dropped, columns, statistic="mean", title=title, descr=view.description, figsize=style.figsize)
+    ax.set_xlabel("Session time (s)")
+    ax.set_ylabel("frames/s")
     _apply_style(ax, style)
     apply_scene_shading(ax, view.scenes)
     return [ax]
