@@ -10,6 +10,7 @@ combined.json format version scheme).
 ## [unreleased]
 
 - socket.io and TCP reflector get per-tile reader and writer roles, like the other transports; logs from before VR2Gather 1.4.7 keep `.all`, with a warning (#52)
+- Latency plots: `receive_ms` shown as "TCP transfer" in both latency plots, only for direct TCP, without warnings for other protocols (#58)
 
 ## [1.4.6] — 2026-11-25
 

@@ -18,7 +18,7 @@ from .views import (
     EndToEndTemporalQualityView, CONTINUITY_MEASURES, LATENCY_STATISTICS,
     extract_latencies, extract_latencies_per_tile, extract_resources,
     extract_framerates, extract_pointcounts, extract_progress,
-    extract_voice, extract_gaze,
+    extract_voice, extract_gaze, TCP_TRANSFER_LABEL,
 )
 
 
@@ -230,7 +230,8 @@ def _apply_style(ax: Axes, style: PlotStyle, *, reverse_legend: bool = False, ca
         pyplot.yticks(**style.tick_kwargs)
     handles, labels = ax.get_legend_handles_labels()
     if capitalize_labels:
-        labels = [label.capitalize() for label in labels]
+        # Only the first letter: str.capitalize() would turn "TCP transfer" into "Tcp transfer".
+        labels = [label[:1].upper() + label[1:] for label in labels]
     ncols = style.legend_kwargs.get('ncols', style.legend_kwargs.get('ncol', 1))
     if style.legend_row_major and ncols > 1:
         nrows = -(-len(labels) // ncols)
@@ -314,10 +315,16 @@ def _plot_latencies_for_tile(df: pd.DataFrame, tilenum: int, ax: Axes, sender: s
             if alt in df.columns:
                 fields[i] = alt
             else:
-                print(f'Warning: missing field {fields[i]} in dataframe')
+                # Only direct TCP readers write receive_ms (#58): its absence is normal.
+                if not fields[i].endswith(".receive_ms"):
+                    print(f'Warning: missing field {fields[i]} in dataframe')
                 todelete.append(fields[i])
     for f in todelete:
         fields.remove(f)
+    receive_fields = [f for f in fields if f.endswith(".receive_ms")]
+    if receive_fields:
+        df = df.rename(columns={receive_fields[0]: TCP_TRANSFER_LABEL})
+        fields[fields.index(receive_fields[0])] = TCP_TRANSFER_LABEL
     latency_fields = [
         f"{receiver}.synchronizer.latency_ms",
         f"{receiver}.pc.renderer.{tilenum}.latency_ms",

@@ -21,7 +21,13 @@ __all__ = [
     "extract_framerates",
     "extract_pointcounts",
     "extract_progress",
+    "TCP_TRANSFER_LABEL",
 ]
+
+# Legend name of the receive_ms layer in the latency plots (#58). Only direct TCP readers write
+# receive_ms: the time from a packet's header until its body is complete. That is the transfer
+# time, not the whole time on the network, and only noticeable for uncompressed point clouds.
+TCP_TRANSFER_LABEL = "TCP transfer"
 
 
 @dataclass
@@ -151,17 +157,20 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         TileCombiner(f"{sender}.pc.grabber.encoder_queue_ms", "encoder queue", "mean", combined=True) +
         TileCombiner(f"{sender}.pc.encoder.encoder_ms", "encoder", "mean", combined=True) +
         TileCombiner(f"{sender}.pc.encoder.transmitter_queue_ms", "transmitter queue", "mean", combined=True) +
+        # Only direct TCP readers write receive_ms; see TCP_TRANSFER_LABEL (#58).
+        TileCombiner(f"{receiver}.pc.reader.*.receive_ms", TCP_TRANSFER_LABEL, "max", combined=True, optional=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.decoder_queue_ms", "decoder queues", "mean", combined=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.decoder_ms", "decoders", "max", combined=True) +
         TileCombiner(f"{receiver}.pc.renderer.*.renderer_queue_ms", "renderer queues", "mean", combined=True)
     )
     area = ds.get_dataframe(
-        predicate=f'"{sender}.pc.grabber" in component_role or "{sender}.pc.encoder" in component_role or "{receiver}.pc.decoder" in component_role or "{receiver}.pc.renderer" in component_role or component_role == "{receiver}.voice.renderer"',
+        predicate=f'"{sender}.pc.grabber" in component_role or "{sender}.pc.encoder" in component_role or "{receiver}.pc.reader" in component_role or "{receiver}.pc.decoder" in component_role or "{receiver}.pc.renderer" in component_role or component_role == "{receiver}.voice.renderer"',
         fields=[
             'sessiontime',
             'component_role.=encoder_queue_ms',
             'component_role.=encoder_ms',
             'component_role.=transmitter_queue_ms',
+            'component_role.=receive_ms',
             'component_role.=decoder_queue_ms',
             'component_role.=decoder_ms',
             'component_role.=renderer_queue_ms',
