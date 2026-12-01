@@ -114,20 +114,28 @@ def _plot_dataframe(dataframe: pd.DataFrame, *, title: Optional[str]=None, nosho
 
 
 # Lines that lie close together hide each other, mostly through frame-to-frame jitter (#61).
-# So noisy lines are drawn as a rolling median, with the raw values faint behind them; the
-# first line is drawn widest and underneath, later ones thinner on top.
+# So noisy lines are drawn smoothed, with the raw values faint behind them; the first line is
+# drawn widest and underneath, later ones thinner on top.
+#
+# How to smooth depends on what the values are:
+# - "median" for values of individual frames, such as latencies: a typical value, robust to spikes.
+# - "mean" for rates over a stats interval (frames/s, bandwidth, CPU): a time-weighted mean, each
+#   value weighted by the time since the previous record. A median of rates is wrong when the
+#   values alternate (for example 7.5 and 15 drops/s: the median says 7.5, the real rate is
+#   about 10), and only means add up across pipeline stages.
 SMOOTHING_WINDOW = "1s"
 _RAW_ALPHA = 0.2
 _RAW_LINEWIDTH = 0.6
 _WIDEST, _THINNEST = 2.6, 0.9
 
 
-def _plot_smoothed(ax: Axes, dataframe: pd.DataFrame, columns: List[str], *, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, x: str = "sessiontime") -> None:
+def _plot_smoothed(ax: Axes, dataframe: pd.DataFrame, columns: List[str], *, statistic: str, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, x: str = "sessiontime") -> None:
     """
     Add columns of a dataframe to ax as smoothed lines with the raw values faint behind them
     (#61). Columns are drawn in the given order: the first widest and underneath. Only the
     smoothed lines get a legend entry. Rows where a column has no value are skipped for that
-    column, so columns from different records can share one dataframe.
+    column, so columns from different records can share one dataframe. statistic is "median"
+    or "mean", see SMOOTHING_WINDOW.
     """
     n = len(columns)
     if colors is None:
@@ -135,7 +143,7 @@ def _plot_smoothed(ax: Axes, dataframe: pd.DataFrame, columns: List[str], *, col
     if labels is None:
         labels = columns
     for i, (column, color, label) in enumerate(zip(columns, colors, labels)):
-        _plot_one_smoothed(ax, dataframe[x], dataframe[column], color=color, width=_smoothed_width(i, n), label=label)
+        _plot_one_smoothed(ax, dataframe[x], dataframe[column], statistic=statistic, color=color, width=_smoothed_width(i, n), label=label)
 
 
 def _smoothed_width(i: int, n: int) -> float:
@@ -143,23 +151,33 @@ def _smoothed_width(i: int, n: int) -> float:
     return _WIDEST - (_WIDEST - _THINNEST) * i / max(n - 1, 1)
 
 
-def _plot_one_smoothed(ax: Axes, times: pd.Series, values: pd.Series, *, color: Any, width: float, label: str, linestyle: str = "-") -> None:
-    """One line of _plot_smoothed(): raw values faint, rolling median on top (#61)."""
+def _plot_one_smoothed(ax: Axes, times: pd.Series, values: pd.Series, *, statistic: str, color: Any, width: float, label: str, linestyle: str = "-") -> None:
+    """One line of _plot_smoothed(): raw values faint, rolling median or time-weighted mean on top (#61)."""
     data = pd.DataFrame({"t": times.values, "v": values.values}).dropna().sort_values("t")
     if data.empty:
         return
-    smoothed = data.set_index(pd.to_timedelta(data["t"], unit="s"))["v"].rolling(SMOOTHING_WINDOW, center=True).median()
+    indexed = data.set_index(pd.to_timedelta(data["t"], unit="s"))
+    if statistic == "median":
+        smoothed = indexed["v"].rolling(SMOOTHING_WINDOW, center=True).median()
+    elif statistic == "mean":
+        # Each value covers the time since the previous record (the first: the typical interval).
+        dt = indexed["t"].diff()
+        dt = dt.fillna(dt.median() if dt.notna().any() else 1.0)
+        weighted = (indexed["v"] * dt).rolling(SMOOTHING_WINDOW, center=True).sum()
+        smoothed = weighted / dt.rolling(SMOOTHING_WINDOW, center=True).sum()
+    else:
+        raise ValueError(f"unknown statistic {statistic!r}")
     ax.plot(data["t"], data["v"], color=color, alpha=_RAW_ALPHA, linewidth=_RAW_LINEWIDTH, linestyle=linestyle, label="_nolegend_")
     ax.plot(data["t"], smoothed.values, color=color, linewidth=width, linestyle=linestyle, label=label)
 
 
-def _plot_smoothed_dataframe(dataframe: pd.DataFrame, columns: List[str], *, title: Optional[str] = None, descr: Optional[str] = None, figsize: Optional[Tuple[float, float]] = None, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, ax: Optional[Axes] = None) -> Axes:
+def _plot_smoothed_dataframe(dataframe: pd.DataFrame, columns: List[str], *, statistic: str, title: Optional[str] = None, descr: Optional[str] = None, figsize: Optional[Tuple[float, float]] = None, colors: Optional[List[Any]] = None, labels: Optional[List[str]] = None, ax: Optional[Axes] = None) -> Axes:
     """Like _plot_dataframe, but with _plot_smoothed() lines (#61)."""
     if dataframe.empty:
         raise DataStoreError("dataframe is empty, nothing to plot")
     if ax is None:
         _, ax = pyplot.subplots(figsize=figsize)
-    _plot_smoothed(ax, dataframe, columns, colors=colors, labels=labels)
+    _plot_smoothed(ax, dataframe, columns, statistic=statistic, colors=colors, labels=labels)
     if descr:
         props = dict(boxstyle='round', facecolor='wheat', alpha=0.5)
         ax.text(0.98, 0.98, descr, transform=ax.transAxes, verticalalignment='top', horizontalalignment='right', fontsize='x-small', bbox=props)  # type: ignore
@@ -331,7 +349,7 @@ def _render_resource(view: ResourceView, labels: Dict[str, str], scale: float, y
     for column in labels.values():
         df[column] = df[column] * scale
     if smoothed:
-        ax = _plot_smoothed_dataframe(df, list(labels.values()), title=title, descr=view.description, figsize=style.figsize, ax=ax)
+        ax = _plot_smoothed_dataframe(df, list(labels.values()), statistic="mean", title=title, descr=view.description, figsize=style.figsize, ax=ax)
     else:
         actual_plotargs = ({} if style.figsize is None else {"figsize": style.figsize}) | style.plot_kwargs
         ax = _plot_dataframe(df, noshow=True, title=title, x="sessiontime", fields=list(labels.values()), descr=view.description, plotargs=actual_plotargs)
@@ -476,7 +494,7 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
         ("voice latency", "green"),
     ]
     lines = [(column, color) for column, color in lines if column in view.end2end.columns]
-    _plot_smoothed(ax, view.end2end, [column for column, _ in lines], colors=[color for _, color in lines])
+    _plot_smoothed(ax, view.end2end, [column for column, _ in lines], statistic="median", colors=[color for _, color in lines])
     if view.framedrops is not None:
         view.framedrops.plot(x='sessiontime', y=['PC Drop event'], marker='|', linestyle='None', color='red', ax=ax, zorder=4)
     if view.tileswitches is not None:
@@ -498,7 +516,7 @@ def render_framerates(view: FramerateView, *, title: str="Frames per second", st
     is well, so they are drawn smoothed, in pipeline order, the first widest (#61).
     """
     columns = [c for c in view.fps.columns if c != 'sessiontime']
-    ax = _plot_smoothed_dataframe(view.fps, columns, title=title, descr=view.description, figsize=style.figsize)
+    ax = _plot_smoothed_dataframe(view.fps, columns, statistic="mean", title=title, descr=view.description, figsize=style.figsize)
     ax.set_xlabel("Session time (s)")
     _apply_style(ax, style)
     apply_scene_shading(ax, view.scenes)
@@ -724,7 +742,7 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
                 if statistic:
                     label += f" ({statistic})"
             # Smoothed, first group widest (#61).
-            _plot_one_smoothed(ax, line["sessiontime"], line["value"], color=view.role_colors[sender],
+            _plot_one_smoothed(ax, line["sessiontime"], line["value"], statistic="median" if with_medium else "mean", color=view.role_colors[sender],
                                width=_smoothed_width(i, len(groups)), label=label, linestyle=linestyles[medium])
         ax.legend()
 
