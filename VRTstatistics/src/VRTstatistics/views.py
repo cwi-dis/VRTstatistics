@@ -22,12 +22,43 @@ __all__ = [
     "extract_pointcounts",
     "extract_progress",
     "TCP_TRANSFER_LABEL",
+    "has_new_latency_meanings",
 ]
 
 # Legend name of the receive_ms layer in the latency plots (#58). Only direct TCP readers write
 # receive_ms: the time from a packet's header until its body is complete. That is the transfer
 # time, not the whole time on the network, and only noticeable for uncompressed point clouds.
 TCP_TRANSFER_LABEL = "TCP transfer"
+
+
+def has_new_latency_meanings(ds: DataStore, role: str) -> bool:
+    """
+    Whether the latency fields in the records of a receiving role have the meanings decided in
+    cwi-dis/cwipc_unity#57 (#54):
+
+    - point cloud `latency_max_ms`: highest display age (age of the point cloud on screen at every
+      displayed frame). Before: highest arrival age, about one frame interval lower.
+    - voice `latency_ms`: lowest over the stats interval. Before: the mean.
+    - point cloud `latency_ms` (lowest arrival age) is the same in both, so it is the one to
+      compare between old and new logs.
+
+    Plots of old logs are deliberately left as they were, labels included, so that re-plotting a
+    run gives the figure that was published from it. Only new logs get the new labels.
+
+    New if the version record has `render_pipeline` (cwi-dis/VR2Gather#434, pushed together with
+    both changes, so it also covers development builds that report the previous version), or if
+    vr2gather is 1.4.7 or later (for combined.json files made before #55 stored render_pipeline).
+    Not covered: a development build with a new VR2Gather but a cwipc_unity from before
+    cwi-dis/cwipc_unity@b04e970.
+    """
+    versions = ds.versions(role)
+    if versions["render_pipeline"] != "unknown":
+        return True
+    try:
+        release = tuple(int(part) for part in versions["vr2gather"].split("+")[0].split("."))
+    except ValueError:
+        return False
+    return release >= (1, 4, 7)
 
 
 @dataclass
@@ -97,6 +128,8 @@ class LatencyView(View):
     end2end: pd.DataFrame
     framedrops: Optional[pd.DataFrame] = None
     tileswitches: Optional[pd.DataFrame] = None
+    # Column of end2end with renderer latency_max_ms: its name depends on its meaning (#54).
+    max_latency_column: str = "max renderer latency"
 
 
 @dataclass
@@ -178,10 +211,12 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
     )
     area = area_filter(area)
 
+    # Old logs keep their old label, so a re-plot gives the published figure (#54).
+    max_latency_column = "oldest on screen" if has_new_latency_meanings(ds, receiver) else "max renderer latency"
     end2end_filter = (
         TileCombiner(f"{receiver}.synchronizer.latency_ms", "synchronizer latency", "max", combined=True) +
         TileCombiner(f"{receiver}.pc.renderer.*.latency_ms", "renderer latency", "min", combined=True) +
-        TileCombiner(f"{receiver}.pc.renderer.*.latency_max_ms", "max renderer latency", "max", combined=True) +
+        TileCombiner(f"{receiver}.pc.renderer.*.latency_max_ms", max_latency_column, "max", combined=True) +
         TileCombiner(f"{receiver}.voice.renderer.latency_ms", "voice latency", "mean", combined=True, optional=True)
     )
     end2end = ds.get_dataframe(
@@ -220,6 +255,7 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         end2end=end2end,
         framedrops=framedrops,
         tileswitches=tileswitches,
+        max_latency_column=max_latency_column,
     )
 
 
@@ -421,16 +457,18 @@ class EndToEndTemporalQualityView(View):
     """End-to-end temporal quality: how media reaches the user in time, per sender and receiver."""
     name: ClassVar[str] = "end-to-end-temporal-quality"
     default_filename: ClassVar[str] = "end-to-end-temporal-quality.pdf"
-    latency: pd.DataFrame  # sessiontime, sender, receiver, medium, value
+    latency: pd.DataFrame  # sessiontime, sender, receiver, medium, value, statistic
     continuity: pd.DataFrame  # sessiontime, sender, receiver, medium, value
     labels: Dict[str, str]
     role_colors: Dict[str, str]
     clock_desync: Optional[str]  # Goes into both directions' latency with opposite signs
 
 
-# What each medium measures at its last stage. Voice latency_ms is a mean over the stats
-# interval, and point cloud latency_max_ms a highest, so the two aren't comparable yet
-# (cwi-dis/VR2Gather#382, cwi-dis/cwipc_unity#57).
+# What each medium's latency was in old logs (before cwi-dis/cwipc_unity#57, see
+# has_new_latency_meanings()): voice latency_ms a mean over the stats interval, point cloud
+# latency_max_ms the highest arrival age, so the two weren't comparable and the plot said which
+# was which. In new logs voice latency_ms is the lowest (when first heard) and point cloud
+# latency_max_ms the oldest on screen, and the plot shows no statistic (#54).
 LATENCY_STATISTICS = {"voice": "mean", "point cloud": "max"}
 CONTINUITY_MEASURES = {"voice": "Voice dropped (%)", "point cloud": "Point cloud fps"}
 
@@ -462,6 +500,13 @@ def extract_end_to_end_temporal_quality(ds: DataStore, *, label_source: str = "r
         def add(table: List[pd.DataFrame], medium: str, values: pd.DataFrame) -> None:
             table.append(values.assign(sender=sender, receiver=receiver, medium=medium))
 
+        # Old logs keep their old labels, so a re-plot gives the published figure (#54).
+        new_meanings = has_new_latency_meanings(ds, receiver)
+
+        def add_latency(medium: str, values: pd.DataFrame) -> None:
+            statistic = "" if new_meanings else LATENCY_STATISTICS[medium]
+            add(latency, medium, values.assign(statistic=statistic))
+
         records = [r for r in ds.data if r["role"] == receiver]
         voice = [
             r for r in records
@@ -469,14 +514,14 @@ def extract_end_to_end_temporal_quality(ds: DataStore, *, label_source: str = "r
         ]
         if voice:
             voice_table = pd.DataFrame(voice)[["sessiontime", "latency_ms", "zero_inserted_percentage"]]
-            add(latency, "voice", voice_table.rename(columns={"latency_ms": "value"})[["sessiontime", "value"]])
+            add_latency("voice", voice_table.rename(columns={"latency_ms": "value"})[["sessiontime", "value"]])
             add(continuity, "voice", voice_table.rename(columns={"zero_inserted_percentage": "value"})[["sessiontime", "value"]])
         point_clouds = [
             r for r in records
             if r["component_role"].startswith(f"{receiver}.pc.renderer.") and "latency_max_ms" in r
         ]
         if point_clouds:
-            add(latency, "point cloud", _worst_across_tiles(point_clouds, "latency_max_ms", "max"))
+            add_latency("point cloud", _worst_across_tiles(point_clouds, "latency_max_ms", "max"))
             add(continuity, "point cloud", _worst_across_tiles(point_clouds, "fps", "min"))
     if not latency:
         raise DataStoreError(f"{ds.filename}: no voice or point cloud records for end-to-end temporal quality")

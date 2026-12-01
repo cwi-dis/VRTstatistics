@@ -13,6 +13,7 @@ combined.json format version scheme).
 - Latency plots: `receive_ms` shown as "TCP transfer" in both latency plots, only for direct TCP, without warnings for other protocols (#58)
 - Resources plots: units on the axes (CPU % of one core, memory in GB committed, bandwidth in Mbit/s), readable legends (#59)
 - `DataStore.versions()` includes `render_pipeline` (BIRP/URP), "unknown" for older logs (#55)
+- Latency plots of logs from VR2Gather 1.4.7 on: "oldest on screen" for the new `latency_max_ms` (display age), voice latency without "(mean)"; older logs keep their old labels, so re-plots match published figures (#54)
 
 ## [1.4.6] — 2026-11-25
 

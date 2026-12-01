@@ -15,7 +15,7 @@ from .analyze import DataFrameFilter, TileCombiner, SessionTimeFilter
 from .annotation import engine
 from .views import (
     LatencyView, LatencyPerTileView, ResourceView, FramerateView, PointcountView, ProgressView, VoiceView, GazeView,
-    EndToEndTemporalQualityView, CONTINUITY_MEASURES, LATENCY_STATISTICS,
+    EndToEndTemporalQualityView, CONTINUITY_MEASURES,
     extract_latencies, extract_latencies_per_tile, extract_resources,
     extract_framerates, extract_pointcounts, extract_progress,
     extract_voice, extract_gaze, TCP_TRANSFER_LABEL,
@@ -390,7 +390,7 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
         descr=view.description,
         plotargs=dict(kind="area", colormap="Paired", figsize=figsize) | style.plot_kwargs,
     )
-    latency_cols = ["synchronizer latency", "renderer latency", "max renderer latency"]
+    latency_cols = ["synchronizer latency", "renderer latency", view.max_latency_column]
     latency_colors = ["blue", "red", "yellow"]
     if "voice latency" in view.end2end.columns:
         latency_cols.append("voice latency")
@@ -401,7 +401,7 @@ def render_latencies(view: LatencyView, *, title: str="Latency contributions (ms
     if view.tileswitches is not None:
         view.tileswitches.plot(x='sessiontime', y=['Tile switch event'], marker='x', linestyle='None', color='blue', ax=ax, zorder=5)
     max_latency = view.end2end["renderer latency"].max()
-    max_max_latency = view.end2end["max renderer latency"].max()
+    max_max_latency = view.end2end[view.max_latency_column].max()
     max_sync_latency = view.end2end["synchronizer latency"].max()
     max_latency = max(max_latency, max_max_latency, max_sync_latency)
     if "voice latency" in view.end2end.columns:
@@ -638,7 +638,11 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
         for (sender, receiver, medium), line in table.groupby(["sender", "receiver", "medium"], sort=False):
             label = f"{view.labels[sender]} → {view.labels[receiver]}"
             if with_medium:
-                label += f" {medium} ({LATENCY_STATISTICS[medium]})"
+                label += f" {medium}"
+                # Only old logs say which statistic, see views.LATENCY_STATISTICS (#54).
+                statistic = line["statistic"].iloc[0] if "statistic" in line else ""
+                if statistic:
+                    label += f" ({statistic})"
             ax.plot(line["sessiontime"], line["value"], color=view.role_colors[sender],
                     linestyle=linestyles[medium], linewidth=0.8, label=label)
         ax.legend()
