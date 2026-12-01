@@ -21,7 +21,7 @@ from .views import (
     extract_latencies, extract_latencies_per_tile, extract_resources,
     extract_framerates, extract_pointcounts, extract_progress,
     extract_voice, extract_gaze, TCP_TRANSFER_LABEL, PC_STAGES,
-    UserPerceivedLatencyView, UPL_MEASURES,
+    UserPerceivedLatencyView, UPL_MEASURES, FRAME_BUDGET_PARTS,
 )
 
 
@@ -556,9 +556,11 @@ def _render_drop_strip(ax: Axes, drops: pd.DataFrame, *, end: float) -> Axes:
 def render_framerates(view: FramerateView, *, title: str="Frames per second", style: PlotStyle=PlotStyle()) -> List[Axes]:
     """
     Render frames-per-second from a FramerateView. The stages lie on top of each other when all
-    is well, so they are drawn smoothed, in pipeline order, the first widest (#61).
+    is well, so they are drawn smoothed, in pipeline order, the first widest (#61). The
+    synchronizer is left out: its fps counts its calls, one per Unity frame, so it is the render
+    rate rather than a point cloud rate (render_render_rate(), #63).
     """
-    columns = [c for c in view.fps.columns if c != 'sessiontime']
+    columns = [c for c in view.fps.columns if c not in ('sessiontime', _SYNCHRONIZER_COLUMN)]
     ax = _plot_smoothed_dataframe(view.fps, columns, statistic="mean", title=title, descr=view.description, figsize=style.figsize)
     ax.set_xlabel("Session time (s)")
     _apply_style(ax, style)
@@ -581,9 +583,30 @@ def render_framerates_dropped(view: FramerateView, *, title: str="Dropped and sk
     return [ax]
 
 
+_SYNCHRONIZER_COLUMN = "synchronizer"
+
+
+def render_render_rate(view: FramerateView, *, title: str="Unity frames per second (render rate)", style: PlotStyle=PlotStyle()) -> List[Axes]:
+    """
+    Render the synchronizer's calls per second, one per Unity frame: the player's render rate.
+    Not a point cloud rate. Without a headset it depends on the display: about 2000 per second
+    with no active display, about 32 with a Remote Desktop session (cwi-dis/VR2Gather#473).
+    Empty list if the view has no synchronizer column.
+    """
+    if _SYNCHRONIZER_COLUMN not in view.fps.columns:
+        return []
+    ax = _plot_smoothed_dataframe(view.fps, [_SYNCHRONIZER_COLUMN], statistic="mean", title=title, descr=view.description,
+                                  figsize=style.figsize, labels=["Unity frames per second (synchronizer calls)"])
+    ax.set_xlabel("Session time (s)")
+    ax.set_ylim(bottom=0)
+    _apply_style(ax, style)
+    apply_scene_shading(ax, view.scenes)
+    return [ax]
+
+
 def render_framerates_and_dropped(view: FramerateView, *, style: PlotStyle=PlotStyle()) -> List[Axes]:
-    """Render fps and dropped-fps subplots from a FramerateView."""
-    return render_framerates(view, style=style) + render_framerates_dropped(view, style=style)
+    """Render point cloud fps, dropped and skipped fps, and the render rate, one page each, from a FramerateView."""
+    return render_framerates(view, style=style) + render_framerates_dropped(view, style=style) + render_render_rate(view, style=style)
 
 
 def render_pointcounts(view: PointcountView, *, title: str="Receiver point counts", style: PlotStyle=PlotStyle()) -> List[Axes]:
@@ -809,17 +832,58 @@ def render_end_to_end_temporal_quality(view: EndToEndTemporalQualityView, *, tit
     return axes
 
 
+# Colours of the frame budget parts (#63), in FRAME_BUDGET_PARTS order: rendered green, losses
+# coloured like their stage in the drop strip (#53), unaccounted grey.
+_BUDGET_COLORS = {
+    "rendered": "tab:green",
+    "unused at the capturer": "plum",
+    "dropped at the capturer": "tab:purple",
+    "dropped at the encoder": "yellowgreen",
+    "not sent (peer not ready, refused)": "tab:pink",
+    "lost in the network": "tab:red",
+    "lost in the connector": "salmon",
+    "dropped at the receiver": "tab:orange",
+    "dropped at the decoder": "tab:brown",
+    "skipped or dropped at the preparer": "tab:olive",
+    "unaccounted": "lightgray",
+}
+
+
+def _render_frame_budget(ax: Axes, values: Callable[[str], pd.DataFrame], *, show_legend: bool) -> None:
+    """
+    The frame budget pane (#63): a stacked area of the frames rendered and of each loss, per
+    second, under a line for the frames captured. Only parts that occur get a legend entry.
+    """
+    parts = []
+    for measure, _, _ in FRAME_BUDGET_PARTS:
+        v = values(measure)
+        if not v.empty:
+            parts.append((measure, v.set_index("sessiontime")["value"]))
+    if not parts:
+        return
+    index = parts[0][1].index
+    stacked = [p.reindex(index).fillna(0).values for _, p in parts]
+    labels = [m if (m == "rendered" or p.max() > 0) else "_nolegend_" for m, p in parts]
+    ax.stackplot(index, stacked, labels=labels, colors=[_BUDGET_COLORS.get(m, "gray") for m, _ in parts], alpha=0.85, linewidth=0)
+    captured = values("captured")
+    ax.plot(captured["sessiontime"], captured["value"], color="black", linewidth=1.2, label="captured")
+    ax.set_ylim(bottom=0)
+    if show_legend:
+        ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), fontsize="x-small")
+
+
 def render_user_perceived_latency(view: UserPerceivedLatencyView, *, title: str = "User-perceived latency", style: PlotStyle = PlotStyle()) -> List[Axes]:
     """
     Render a UserPerceivedLatencyView (#63): per direction a column of four panes: picture age
     (synchronizer target, oldest and youngest on screen), oldest − target, spread (oldest −
-    youngest), and point clouds rendered per second. Each row has the same y range in all
+    youngest), and the frame budget (frames captured; how many were rendered and where the others
+    were lost). Each row has the same y range in all
     directions, so they can be compared at a glance.
     """
     panes = list(dict.fromkeys(pane for _, pane, _ in UPL_MEASURES))
     units = {pane: unit for _, pane, unit in UPL_MEASURES}
     ylabels = {"picture age": "Picture age (ms)", "oldest − target": "oldest − target\n(ms)",
-               "spread": "oldest − youngest\n(ms)", "rendered": "rendered\n(per second)"}
+               "spread": "oldest − youngest\n(ms)", "frame budget": "frames\n(per second)"}
     # The target widest and underneath: oldest on screen should lie on it (#61).
     lines = {"synchronizer target": "blue", "oldest on screen": "gold", "youngest on screen": "red"}
     n = len(view.directions)
@@ -843,10 +907,10 @@ def render_user_perceived_latency(view: UserPerceivedLatencyView, *, title: str 
         for row, (measure, color, statistic) in enumerate([
             ("oldest on screen − synchronizer target", "black", "median"),
             ("spread", "purple", "median"),
-            ("rendered per second", "tab:green", "mean"),  # a rate: time-weighted mean (#61)
         ], start=1):
             v = values(measure)
             _plot_one_smoothed(axs[row][col], v["sessiontime"], v["value"], statistic=statistic, color=color, width=1.5, label=measure)
+        _render_frame_budget(axs[3][col], values, show_legend=(col == len(view.directions) - 1))
         axs[1][col].axhline(0, color="gray", linewidth=0.8)
         axs[-1][col].set_xlabel("Session time (s)")
         for row, pane in enumerate(panes):

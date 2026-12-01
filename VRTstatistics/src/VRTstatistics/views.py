@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Type
 import numpy as np
@@ -28,6 +29,7 @@ __all__ = [
     "PC_STAGES",
     "UserPerceivedLatencyView",
     "UPL_MEASURES",
+    "FRAME_BUDGET_PARTS",
     "extract_user_perceived_latency",
 ]
 
@@ -651,7 +653,26 @@ UPL_MEASURES = [
     ("youngest on screen", "picture age", "ms"),
     ("oldest on screen − synchronizer target", "oldest − target", "ms"),
     ("spread", "spread", "ms"),                       # oldest − youngest on screen
-    ("rendered per second", "rendered", "per second"),
+    # The frame budget: per second, the frames captured, and how many of them were rendered and
+    # where the others were lost; rendered + all losses = captured. See FRAME_BUDGET_PARTS.
+    ("captured", "frame budget", "per second"),
+]
+
+# The parts of the frame budget, bottom to top in the plot: (measure, where, counter). A counter
+# "drop:<stage>" counts the drop records of that PC_STAGES stage; "<role part>:<field>" sums an n_*
+# counter of that stage. Same sources as checks.frame_accounting() (#57), but per second (#63).
+FRAME_BUDGET_PARTS = [
+    ("rendered", "receiver", "pc.renderer:n_pointclouds"),
+    ("unused at the capturer", "sender", "pc.grabber:n_unused"),
+    ("dropped at the capturer", "sender", "drop:capturer"),
+    ("dropped at the encoder", "sender", "drop:encoder"),
+    ("not sent (peer not ready, refused)", "sender", "pc.writer:n_unused,drop:transmitter"),
+    ("lost in the network", "receiver", "pc.reader:n_incomplete,pc.reader:n_missing"),
+    ("lost in the connector", "receiver", "pc.reader:n_skipped,pc.reader:n_late"),
+    ("dropped at the receiver", "receiver", "drop:receiver"),
+    ("dropped at the decoder", "receiver", "drop:decoder"),
+    ("skipped or dropped at the preparer", "receiver", "pc.preparer:n_skipped,drop:preparer"),
+    ("unaccounted", "", ""),  # captured − rendered − all the above
 ]
 
 # Fewer periodic records per renderer than this means the log has only final stats records
@@ -665,12 +686,73 @@ def _over_tiles(records: List[Dict[str, Any]], field_name: str, how: str) -> pd.
     return getattr(per_tile.ffill(), how)(axis=1)
 
 
+# Seconds per bin of the frame budget, and how many bins its rolling mean spans (#63).
+_BUDGET_BIN_S = 1.0
+_BUDGET_SMOOTH_BINS = 3
+
+
+def _frame_budget(ds: DataStore, sender: str, receiver: str) -> Dict[str, pd.Series]:
+    """
+    Per second (bins of _BUDGET_BIN_S, smoothed over _BUDGET_SMOOTH_BINS bins): the frames captured,
+    and the FRAME_BUDGET_PARTS, so that rendered + all losses = captured (#63).
+
+    Counts are assigned to the bin of the record that reports them. Tiles: the capturer is shared;
+    for later stages the tile with the fewest frames rendered, and per loss the tile that lost
+    the most, so the budget is for complete pictures (an approximation when tiles lose different
+    frames). Unaccounted (frames that no counter explains) is captured − rendered − all losses, at
+    least 0; frames on their way at a bin boundary make it uneven.
+    """
+    roles = {"sender": sender, "receiver": receiver}
+    end = max((r["sessiontime"] for r in ds.data if "sessiontime" in r), default=0.0)
+    bins = np.arange(0.0, end + _BUDGET_BIN_S, _BUDGET_BIN_S)
+    if len(bins) < 2:
+        return {}
+
+    def per_second(times: List[float], counts: List[float]) -> pd.Series:
+        hist, _ = np.histogram(times, bins=bins, weights=counts)
+        return pd.Series(hist / _BUDGET_BIN_S, index=bins[:-1] + _BUDGET_BIN_S / 2)
+
+    def counted(side: str, spec: str) -> pd.Series:
+        """Frames per second for one "drop:<stage>" or "<role part>:<field>", the worst tile."""
+        role = roles[side]
+        per_tile: Dict[str, Tuple[List[float], List[float]]] = defaultdict(lambda: ([], []))
+        if spec.startswith("drop:"):
+            stage = spec.split(":", 1)[1]
+            for r in ds.data:
+                if r.get("drop") == 1 and "sessiontime" in r and _pc_stage(str(r.get("component_role", "")), sender, receiver) == stage:
+                    tile = str(r.get("stream", r.get("component_role", "")))
+                    per_tile[tile][0].append(r["sessiontime"]); per_tile[tile][1].append(1.0)
+        else:
+            part, field_name = spec.split(":", 1)
+            prefix = f"{role}.{part}"
+            for r in ds.data:
+                cr = str(r.get("component_role", ""))
+                if (cr == prefix or cr.startswith(prefix + ".")) and isinstance(r.get(field_name), (int, float)) and "sessiontime" in r:
+                    per_tile[cr][0].append(r["sessiontime"]); per_tile[cr][1].append(float(r[field_name]))
+        if not per_tile:
+            return pd.Series(0.0, index=bins[:-1] + _BUDGET_BIN_S / 2)
+        rates = pd.concat([per_second(t, c) for t, c in per_tile.values()], axis=1)
+        return rates.min(axis=1) if spec == "pc.renderer:n_pointclouds" else rates.max(axis=1)
+
+    captured = counted("sender", "pc.grabber:n_pointclouds")
+    parts: Dict[str, pd.Series] = {}
+    for measure, side, specs in FRAME_BUDGET_PARTS:
+        if not side:
+            continue
+        parts[measure] = sum((counted(side, spec) for spec in specs.split(",")), pd.Series(0.0, index=captured.index))
+    parts["unaccounted"] = (captured - sum(parts.values())).clip(lower=0)
+    smooth = lambda v: v.rolling(_BUDGET_SMOOTH_BINS, center=True, min_periods=1).mean()
+    result = {"captured": smooth(captured)}
+    result.update({measure: smooth(values) for measure, values in parts.items()})
+    return result
+
+
 def extract_user_perceived_latency(ds: DataStore) -> UserPerceivedLatencyView:
     """
     Extract the user-perceived latency per direction (#63).
 
     - Tiles: youngest and oldest on screen are both the highest over the tiles (a complete
-      picture is on screen only once its last tile has arrived); rendered per second the lowest.
+      picture is on screen only once its last tile has arrived). The frame budget: see _frame_budget().
       All tiles are assumed to be shown: tile selection is not handled (never used so far).
     - Oldest on screen − synchronizer target uses the target at the time of each renderer record.
     - Known limitation: when the sender leaves before the scene ends, its last point cloud stays
@@ -699,7 +781,6 @@ def extract_user_perceived_latency(ds: DataStore) -> UserPerceivedLatencyView:
             raise DataStoreError(f"{sender} → {receiver}: point clouds but no synchronizer records")
         oldest = _over_tiles(renderers, "latency_max_ms", "max")
         youngest = _over_tiles([r for r in renderers if "latency_ms" in r], "latency_ms", "max")
-        rendered = _over_tiles([r for r in renderers if "fps" in r], "fps", "min")
         target = pd.Series({r["sessiontime"]: r["latency_ms"] for r in target_records}).sort_index()
         target_at_oldest = pd.Series(np.interp(oldest.index, target.index, target.values), index=oldest.index)
         series = {
@@ -708,8 +789,8 @@ def extract_user_perceived_latency(ds: DataStore) -> UserPerceivedLatencyView:
             "youngest on screen": youngest,
             "oldest on screen − synchronizer target": oldest - target_at_oldest,
             "spread": oldest - youngest.reindex(oldest.index).ffill(),
-            "rendered per second": rendered,
         }
+        series.update(_frame_budget(ds, sender, receiver))
         for measure, values in series.items():
             values = values.dropna()
             rows.append(pd.DataFrame({"sessiontime": values.index, "value": values.values}).assign(sender=sender, receiver=receiver, measure=measure))

@@ -20,6 +20,7 @@ combined.json format version scheme).
 - `checks.report_frame_accounting()`: per direction and tile, the frames each point cloud stage handled and why frames were lost between stages, for checker scripts (#57)
 - More checks for checker scripts: `check_drops`, `check_unaccounted` (frame accounting above a threshold), `check_unused`, `check_unity_logs`; `frame_accounting()` returns the funnel as data (#53, #57)
 - New view `user-perceived-latency`: per direction the picture age (oldest and youngest on screen) against the synchronizer target, their difference, the spread and the rendered frame rate (#63)
+- `user-perceived-latency`: the bottom pane is a frame budget: frames captured per second, split into rendered and lost, by where they were lost; `framerates` shows the synchronizer (one call per Unity frame) on its own page as the render rate (#63)
 
 ## [1.4.6] — 2026-11-25
 
