@@ -9,6 +9,16 @@ combined.json format version scheme).
 
 ## [unreleased]
 
+- socket.io and TCP reflector get per-tile reader and writer roles, like the other transports; logs from before VR2Gather 1.4.7 keep `.all`, with a warning (#52)
+- Latency plots: `receive_ms` shown as "TCP transfer" in both latency plots, only for direct TCP, without warnings for other protocols (#58)
+- Resources plots: units on the axes (CPU % of one core, memory in GB committed, bandwidth in Mbit/s), readable legends (#59)
+- `DataStore.versions()` includes `render_pipeline` (BIRP/URP), "unknown" for older logs (#55)
+- Latency plots of logs from VR2Gather 1.4.7 on: "oldest on screen" for the new `latency_max_ms` (display age), voice latency without "(mean)"; older logs keep their old labels, so re-plots match published figures (#54)
+- Line plots readable when lines overlap: 1 s median lines with faint raw data, widest line underneath; "youngest on screen" for renderer latency in new logs; bandwidth per direction for bidirectional sessions (#61)
+- Dropped frames: a strip under the latency plot with drops per second per stage, on by default for logs from VR2Gather 1.4.7 on; dropped panel also shows skipped frames (#53)
+- Dash writers got tile numbers one too low (`pc.writer.-1`); re-ingest Dash runs (#62)
+- `checks.report_frame_accounting()`: per direction and tile, the frames each point cloud stage handled and why frames were lost between stages, for checker scripts (#57)
+
 ## [1.4.6] — 2026-11-25
 
 - Generic analysis code from TrolleyExperiment is now part of VRTstatistics: views `voice-activity`, `gaze` and `end-to-end-temporal-quality`, `VRTstatistics.checks` for post-session checker scripts, `DataStore` helpers for roles, role labels and colours, scenes, referenced files, orchestrator time and app versions, and per-experiment analysis modules loaded with `--module` (#39, #41, #32, #35, cwi-dis/VR2Gather#373)

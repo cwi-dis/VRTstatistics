@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Type
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Type
 import pandas as pd
 
 from .datastore import DataStore, DataStoreError
@@ -21,7 +21,84 @@ __all__ = [
     "extract_framerates",
     "extract_pointcounts",
     "extract_progress",
+    "TCP_TRANSFER_LABEL",
+    "has_new_latency_meanings",
+    "has_drop_records",
+    "PC_STAGES",
 ]
+
+# Legend name of the receive_ms layer in the latency plots (#58). Only direct TCP readers write
+# receive_ms: the time from a packet's header until its body is complete. That is the transfer
+# time, not the whole time on the network, and only noticeable for uncompressed point clouds.
+TCP_TRANSFER_LABEL = "TCP transfer"
+
+
+def has_new_latency_meanings(ds: DataStore, role: str) -> bool:
+    """
+    Whether the latency fields in the records of a receiving role have the meanings decided in
+    cwi-dis/cwipc_unity#57 (#54):
+
+    - point cloud `latency_max_ms`: highest display age (age of the point cloud on screen at every
+      displayed frame). Before: highest arrival age, about one frame interval lower.
+    - voice `latency_ms`: lowest over the stats interval. Before: the mean.
+    - point cloud `latency_ms` (lowest arrival age) is the same in both, so it is the one to
+      compare between old and new logs.
+
+    Plots of old logs are deliberately left as they were, labels included, so that re-plotting a
+    run gives the figure that was published from it. Only new logs get the new labels.
+
+    New if the version record has `render_pipeline` (cwi-dis/VR2Gather#434, pushed together with
+    both changes, so it also covers development builds that report the previous version), or if
+    vr2gather is 1.4.7 or later (for combined.json files made before #55 stored render_pipeline).
+    Not covered: a development build with a new VR2Gather but a cwipc_unity from before
+    cwi-dis/cwipc_unity@b04e970.
+    """
+    versions = ds.versions(role)
+    if versions["render_pipeline"] != "unknown":
+        return True
+    try:
+        release = tuple(int(part) for part in versions["vr2gather"].split("+")[0].split("."))
+    except ValueError:
+        return False
+    return release >= (1, 4, 7)
+
+
+def has_drop_records(ds: DataStore) -> bool:
+    """
+    Whether a log has the drop reporting of cwi-dis/VR2Gather#457 (VR2Gather 1.4.7): one record
+    per dropped frame (`drop=1, reason=…`), and the preparers' catch-up skips as `fps_skipped`
+    instead of `fps_dropped` (#53).
+
+    Recognised by `fps_skipped` in the point cloud preparer records, or by any drop record. Not
+    by drop records alone: a new log without any drops has none.
+    """
+    for record in ds.data:
+        if record.get("drop") == 1:
+            return True
+        if "fps_skipped" in record and str(record.get("component", "")).startswith("AsyncPointCloudPreparer"):
+            return True
+    return False
+
+
+# Point cloud stages of a media path, in pipeline order: (side, role part, name shown) (#53).
+PC_STAGES = [
+    ("sender", "pc.grabber", "capturer"),
+    ("sender", "pc.encoder", "encoder"),
+    ("sender", "pc.writer", "transmitter"),
+    ("receiver", "pc.reader", "receiver"),
+    ("receiver", "pc.decoder", "decoder"),
+    ("receiver", "pc.preparer", "preparer"),
+    ("receiver", "pc.renderer", "renderer"),
+]
+
+
+def _pc_stage(component_role: str, sender: str, receiver: str) -> Optional[str]:
+    """The PC_STAGES name of a component role on the media path from sender to receiver, or None."""
+    for side, part, name in PC_STAGES:
+        prefix = f"{sender if side == 'sender' else receiver}.{part}"
+        if component_role == prefix or component_role.startswith(prefix + "."):
+            return name
+    return None
 
 
 @dataclass
@@ -89,8 +166,14 @@ class LatencyView(View):
     required_annotation: ClassVar[str] = "media_path"
     area: pd.DataFrame
     end2end: pd.DataFrame
-    framedrops: Optional[pd.DataFrame] = None
+    framedrops: Optional[pd.DataFrame] = None  # Old logs: "PC Drop event" per record with fps_dropped > 0
     tileswitches: Optional[pd.DataFrame] = None
+    # Columns of end2end with renderer latency_max_ms and latency_ms: their names depend on the
+    # meanings in the log (#54, #61).
+    max_latency_column: str = "max renderer latency"
+    min_latency_column: str = "renderer latency"
+    # New logs: one row per dropped frame of the media path: sessiontime, stage, reason (#53).
+    drops: Optional[pd.DataFrame] = None
 
 
 @dataclass
@@ -111,6 +194,8 @@ class ResourceView(View):
     name: ClassVar[str] = "resources"
     default_filename: ClassVar[str] = "resources.pdf"
     resources: pd.DataFrame
+    # (sending role, receiving role) per direction, for bidirectional sessions only (#61).
+    directions: List[Tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -141,8 +226,14 @@ class ProgressView(View):
     progress: pd.DataFrame
 
 
-def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tileswitches: bool = False) -> LatencyView:
-    """Extract latency contribution data from a DataStore."""
+def extract_latencies(ds: DataStore, *, show_framedrops: Optional[bool] = None, show_tileswitches: bool = False) -> LatencyView:
+    """
+    Extract latency contribution data from a DataStore.
+
+    show_framedrops: None (the default) shows dropped frames for logs with drop records (#53)
+    and not for older logs, whose plots stay as they were. True also marks the old way for older
+    logs: a "PC Drop event" for every record with fps_dropped > 0.
+    """
     media_path = engine.ensure(ds, "media_path")
     sender = media_path["sender"]
     receiver = media_path["receiver"]
@@ -151,17 +242,20 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         TileCombiner(f"{sender}.pc.grabber.encoder_queue_ms", "encoder queue", "mean", combined=True) +
         TileCombiner(f"{sender}.pc.encoder.encoder_ms", "encoder", "mean", combined=True) +
         TileCombiner(f"{sender}.pc.encoder.transmitter_queue_ms", "transmitter queue", "mean", combined=True) +
+        # Only direct TCP readers write receive_ms; see TCP_TRANSFER_LABEL (#58).
+        TileCombiner(f"{receiver}.pc.reader.*.receive_ms", TCP_TRANSFER_LABEL, "max", combined=True, optional=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.decoder_queue_ms", "decoder queues", "mean", combined=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.decoder_ms", "decoders", "max", combined=True) +
         TileCombiner(f"{receiver}.pc.renderer.*.renderer_queue_ms", "renderer queues", "mean", combined=True)
     )
     area = ds.get_dataframe(
-        predicate=f'"{sender}.pc.grabber" in component_role or "{sender}.pc.encoder" in component_role or "{receiver}.pc.decoder" in component_role or "{receiver}.pc.renderer" in component_role or component_role == "{receiver}.voice.renderer"',
+        predicate=f'"{sender}.pc.grabber" in component_role or "{sender}.pc.encoder" in component_role or "{receiver}.pc.reader" in component_role or "{receiver}.pc.decoder" in component_role or "{receiver}.pc.renderer" in component_role or component_role == "{receiver}.voice.renderer"',
         fields=[
             'sessiontime',
             'component_role.=encoder_queue_ms',
             'component_role.=encoder_ms',
             'component_role.=transmitter_queue_ms',
+            'component_role.=receive_ms',
             'component_role.=decoder_queue_ms',
             'component_role.=decoder_ms',
             'component_role.=renderer_queue_ms',
@@ -169,10 +263,15 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
     )
     area = area_filter(area)
 
+    # Old logs keep their old labels, so a re-plot gives the published figure (#54, #61).
+    if has_new_latency_meanings(ds, receiver):
+        max_latency_column, min_latency_column = "oldest on screen", "youngest on screen"
+    else:
+        max_latency_column, min_latency_column = "max renderer latency", "renderer latency"
     end2end_filter = (
         TileCombiner(f"{receiver}.synchronizer.latency_ms", "synchronizer latency", "max", combined=True) +
-        TileCombiner(f"{receiver}.pc.renderer.*.latency_ms", "renderer latency", "min", combined=True) +
-        TileCombiner(f"{receiver}.pc.renderer.*.latency_max_ms", "max renderer latency", "max", combined=True) +
+        TileCombiner(f"{receiver}.pc.renderer.*.latency_ms", min_latency_column, "min", combined=True) +
+        TileCombiner(f"{receiver}.pc.renderer.*.latency_max_ms", max_latency_column, "max", combined=True) +
         TileCombiner(f"{receiver}.voice.renderer.latency_ms", "voice latency", "mean", combined=True, optional=True)
     )
     end2end = ds.get_dataframe(
@@ -185,8 +284,20 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
     )
     end2end = end2end_filter(end2end)
 
+    new_drops = has_drop_records(ds)
+    if show_framedrops is None:
+        show_framedrops = new_drops
+    drops: Optional[pd.DataFrame] = None
+    if show_framedrops and new_drops:
+        rows = []
+        for r in ds.data:
+            if r.get("drop") == 1:
+                stage = _pc_stage(str(r.get("component_role", "")), sender, receiver)
+                if stage is not None:
+                    rows.append({"sessiontime": r["sessiontime"], "stage": stage, "reason": r.get("reason", "unknown")})
+        drops = pd.DataFrame(rows, columns=["sessiontime", "stage", "reason"])
     framedrops: Optional[pd.DataFrame] = None
-    if show_framedrops:
+    if show_framedrops and not new_drops:
         framedrops_df = ds.get_dataframe(fields=['component', 'sessiontime', 'fps_dropped'])
         framedrops_df = framedrops_df[framedrops_df['fps_dropped'] > 0].copy()
         if framedrops_df.shape[0] > 0:
@@ -211,6 +322,9 @@ def extract_latencies(ds: DataStore, *, show_framedrops: bool = False, show_tile
         end2end=end2end,
         framedrops=framedrops,
         tileswitches=tileswitches,
+        max_latency_column=max_latency_column,
+        min_latency_column=min_latency_column,
+        drops=drops,
     )
 
 
@@ -255,7 +369,13 @@ def extract_resources(ds: DataStore) -> ResourceView:
         fields=['sessiontime', 'role.=cpu', 'role.=mem', 'role.=recv_bandwidth', 'role.=sent_bandwidth']
     )
     resources = dataFilter(resources)
-    return ResourceView(description=ds.describe(), scenes=ds.scenes(), resources=resources)
+    # Bidirectional: both roles show the other's point cloud (#61).
+    roles = ds.roles()
+    showing = {str(r.get("component_role", "")).split(".pc.renderer.")[0] for r in ds.data if ".pc.renderer." in str(r.get("component_role", ""))}
+    directions: List[Tuple[str, str]] = []
+    if len(roles) == 2 and set(roles) <= showing:
+        directions = [(roles[0], roles[1]), (roles[1], roles[0])]
+    return ResourceView(description=ds.describe(), scenes=ds.scenes(), resources=resources, directions=directions)
 
 
 def extract_framerates(ds: DataStore) -> FramerateView:
@@ -285,6 +405,7 @@ def extract_framerates(ds: DataStore) -> FramerateView:
     )
     fps = fps_filter(fps)
 
+    new_drops = has_drop_records(ds)
     fps_dropped_filter = (
         TileCombiner(f"{sender}.voice.grabber.fps_dropped", "voice capturer dropped", "min", combined=True, optional=True) +
         TileCombiner(f"{sender}.voice.encoder.fps_dropped", "voice encoder dropped", "min", combined=True, optional=True) +
@@ -294,11 +415,14 @@ def extract_framerates(ds: DataStore) -> FramerateView:
         TileCombiner(f"{sender}.pc.encoder.fps_dropped", "encoders dropped", "sum", combined=True) +
         TileCombiner(f"{receiver}.pc.reader.*.fps_dropped", "receivers dropped", "sum", combined=True) +
         TileCombiner(f"{receiver}.pc.decoder.*.fps_dropped", "decoders dropped", "sum", combined=True) +
-        TileCombiner(f"{receiver}.pc.preparer.*.fps_dropped", "preparers dropped", "sum", combined=True)
+        # Before cwi-dis/VR2Gather#457 the preparers' fps_dropped were catch-up skips (#53).
+        TileCombiner(f"{receiver}.pc.preparer.*.fps_dropped", "preparers dropped" if new_drops else "preparers dropped (skips)", "sum", combined=True) +
+        TileCombiner(f"{receiver}.pc.preparer.*.fps_skipped", "preparers skipped", "sum", combined=True, optional=True) +
+        TileCombiner(f"{receiver}.voice.preparer.fps_skipped", "voice preparer skipped", "sum", combined=True, optional=True)
     )
     fps_dropped = ds.get_dataframe(
-        predicate='component_role and "fps_dropped" in record',
-        fields=['sessiontime', 'component_role.=fps_dropped']
+        predicate='component_role and ("fps_dropped" in record or "fps_skipped" in record)',
+        fields=['sessiontime', 'component_role.=fps_dropped', 'component_role.=fps_skipped']
     )
     fps_dropped = fps_dropped_filter(fps_dropped)
 
@@ -412,16 +536,18 @@ class EndToEndTemporalQualityView(View):
     """End-to-end temporal quality: how media reaches the user in time, per sender and receiver."""
     name: ClassVar[str] = "end-to-end-temporal-quality"
     default_filename: ClassVar[str] = "end-to-end-temporal-quality.pdf"
-    latency: pd.DataFrame  # sessiontime, sender, receiver, medium, value
+    latency: pd.DataFrame  # sessiontime, sender, receiver, medium, value, statistic
     continuity: pd.DataFrame  # sessiontime, sender, receiver, medium, value
     labels: Dict[str, str]
     role_colors: Dict[str, str]
     clock_desync: Optional[str]  # Goes into both directions' latency with opposite signs
 
 
-# What each medium measures at its last stage. Voice latency_ms is a mean over the stats
-# interval, and point cloud latency_max_ms a highest, so the two aren't comparable yet
-# (cwi-dis/VR2Gather#382, cwi-dis/cwipc_unity#57).
+# What each medium's latency was in old logs (before cwi-dis/cwipc_unity#57, see
+# has_new_latency_meanings()): voice latency_ms a mean over the stats interval, point cloud
+# latency_max_ms the highest arrival age, so the two weren't comparable and the plot said which
+# was which. In new logs voice latency_ms is the lowest (when first heard) and point cloud
+# latency_max_ms the oldest on screen, and the plot shows no statistic (#54).
 LATENCY_STATISTICS = {"voice": "mean", "point cloud": "max"}
 CONTINUITY_MEASURES = {"voice": "Voice dropped (%)", "point cloud": "Point cloud fps"}
 
@@ -453,6 +579,13 @@ def extract_end_to_end_temporal_quality(ds: DataStore, *, label_source: str = "r
         def add(table: List[pd.DataFrame], medium: str, values: pd.DataFrame) -> None:
             table.append(values.assign(sender=sender, receiver=receiver, medium=medium))
 
+        # Old logs keep their old labels, so a re-plot gives the published figure (#54).
+        new_meanings = has_new_latency_meanings(ds, receiver)
+
+        def add_latency(medium: str, values: pd.DataFrame) -> None:
+            statistic = "" if new_meanings else LATENCY_STATISTICS[medium]
+            add(latency, medium, values.assign(statistic=statistic))
+
         records = [r for r in ds.data if r["role"] == receiver]
         voice = [
             r for r in records
@@ -460,14 +593,14 @@ def extract_end_to_end_temporal_quality(ds: DataStore, *, label_source: str = "r
         ]
         if voice:
             voice_table = pd.DataFrame(voice)[["sessiontime", "latency_ms", "zero_inserted_percentage"]]
-            add(latency, "voice", voice_table.rename(columns={"latency_ms": "value"})[["sessiontime", "value"]])
+            add_latency("voice", voice_table.rename(columns={"latency_ms": "value"})[["sessiontime", "value"]])
             add(continuity, "voice", voice_table.rename(columns={"zero_inserted_percentage": "value"})[["sessiontime", "value"]])
         point_clouds = [
             r for r in records
             if r["component_role"].startswith(f"{receiver}.pc.renderer.") and "latency_max_ms" in r
         ]
         if point_clouds:
-            add(latency, "point cloud", _worst_across_tiles(point_clouds, "latency_max_ms", "max"))
+            add_latency("point cloud", _worst_across_tiles(point_clouds, "latency_max_ms", "max"))
             add(continuity, "point cloud", _worst_across_tiles(point_clouds, "fps", "min"))
     if not latency:
         raise DataStoreError(f"{ds.filename}: no voice or point cloud records for end-to-end temporal quality")
