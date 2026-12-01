@@ -236,7 +236,12 @@ class SessionNormalizer:
         writers = [r for r in by_component[writer_umbrella] if "pusher" in r]
         if writers:
             for wr in writers:
-                tile = wr["tile"] - 1 if "tile" in wr else wr.get("stream", 0)
+                if "tile" not in wr:
+                    tile = wr.get("stream", 0)
+                elif "B2DWriter" in writer_umbrella:
+                    tile = wr["tile"] - 1  # The old Dash writer numbered tiles from 1 (#62)
+                else:
+                    tile = wr["tile"]
                 info.component_map[wr["pusher"]] = f"{role}.pc.writer.{tile}"
         elif protocol in ("socketio", "tcpreflector"):
             # Backward compatibility, see _warn_old_style().
