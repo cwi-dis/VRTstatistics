@@ -3,6 +3,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Tuple, Optional, List, Dict, Any, cast, Literal
 from matplotlib.axes import Axes
+from matplotlib.backend_bases import FigureCanvasBase
 from matplotlib.figure import Figure
 import matplotlib.colors as mcolors
 import matplotlib.patches as mpatches
@@ -211,13 +212,14 @@ def publish_plots(
     *,
     dirname: Optional[str] = None,
     file_name: Optional[str] = None,
-    format: str = "pdf",
+    format: Optional[str] = None,
     dpi: float | Literal["figure"] = "figure",
     showplot: bool = True,
     saveplot: bool = False,
 ) -> None:
     """Save and/or show a list of axes (and their figures).
 
+    The file extension determines the format. An explicit format must match it.
     Recovers figures from axes preserving order. PDF saves all figures as pages.
     Other formats require a single figure; raises DataStoreError if more than one.
     """
@@ -226,6 +228,15 @@ def publish_plots(
             raise DataStoreError("publish_plots: saveplot=True requires dirname")
         if not file_name:
             raise DataStoreError("publish_plots: saveplot=True requires file_name")
+        extension = os.path.splitext(file_name)[1].removeprefix(".").lower()
+        if extension not in FigureCanvasBase.get_supported_filetypes():
+            raise DataStoreError(f"publish_plots: missing or unsupported file extension in {file_name!r}")
+        if format is not None:
+            aliases = {"jpg": "jpeg", "tif": "tiff", "rgba": "raw"}
+            requested = format.lower()
+            if aliases.get(requested, requested) != aliases.get(extension, extension):
+                raise DataStoreError(f"publish_plots: format {format!r} does not match {file_name!r}")
+        format = extension
         path = os.path.join(dirname, file_name)
         figs = list(dict.fromkeys(ax.get_figure() for ax in axes))
         if format == "pdf":
@@ -237,7 +248,7 @@ def publish_plots(
             if len(figs) > 1:
                 raise DataStoreError(
                     f"publish_plots: cannot save {len(figs)} figures to a single {format} file; "
-                    "use format='pdf' or call publish_plots once per figure"
+                    "use a .pdf file or call publish_plots once per figure"
                 )
             figs[0].savefig(path, bbox_inches='tight', dpi=dpi, format=format, pad_inches=0.01)  # type: ignore
     if showplot:
@@ -698,7 +709,7 @@ def plot_latencies_per_tile(ds: DataStore, dirname: Optional[str]=None, showplot
     publish_plots(axes, dirname=dirname, file_name="latencies-per-tile.pdf", showplot=showplot, saveplot=saveplot)
     return axes
 
-def plot_latencies(ds: DataStore, dpi: float|Literal["figure"]="figure", format: str="pdf", file_name: str="latencies.pdf", title: str="Latency contributions (ms)", label_dict: Dict[str, Any]={}, tick_dict: Dict[str, Any]={}, legend_dict: Dict[str, Any]={}, labelspacing: float=0.5, ncols: int=1, use_row_major: bool=False, dirname: Optional[str]=None, showplot: bool=True, saveplot: bool=False, max_y: float=0, figsize: Tuple[int, int]=(6, 4), show_disruptions: bool=False, plotargs: Dict[str, Any]={}) -> List[Axes]:
+def plot_latencies(ds: DataStore, dpi: float|Literal["figure"]="figure", format: Optional[str]=None, file_name: str="latencies.pdf", title: str="Latency contributions (ms)", label_dict: Dict[str, Any]={}, tick_dict: Dict[str, Any]={}, legend_dict: Dict[str, Any]={}, labelspacing: float=0.5, ncols: int=1, use_row_major: bool=False, dirname: Optional[str]=None, showplot: bool=True, saveplot: bool=False, max_y: float=0, figsize: Tuple[int, int]=(6, 4), show_disruptions: bool=False, plotargs: Dict[str, Any]={}) -> List[Axes]:
     legend_kwargs: Dict[str, Any] = {'labelspacing': labelspacing, 'ncols': ncols}
     if legend_dict:
         legend_kwargs['prop'] = legend_dict

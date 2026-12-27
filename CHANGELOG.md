@@ -9,6 +9,7 @@ combined.json format version scheme).
 
 ## [unreleased]
 
+- `publish_plots` and `VRTstatistics-plot --type` save in the format named by the file extension and reject missing, unknown or conflicting extensions (#48)
 - socket.io and TCP reflector get per-tile reader and writer roles, like the other transports; logs from before VR2Gather 1.4.7 keep `.all`, with a warning (#52)
 - Latency plots: `receive_ms` shown as "TCP transfer" in both latency plots, only for direct TCP, without warnings for other protocols (#58)
 - Resources plots: units on the axes (CPU % of one core, memory in GB committed, bandwidth in Mbit/s), readable legends (#59)

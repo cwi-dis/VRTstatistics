@@ -22,7 +22,7 @@ def main():
     parser.add_argument("-d", "--datastore", metavar="FILE",
                         help="DataStore file to plot")
     parser.add_argument(
-        "-o", "--output", metavar="FILE", help="Output plot image file (default: show interactively)"
+        "-o", "--output", metavar="FILE", help="Output plot image file, format from extension (default: show interactively)"
     )
     parser.add_argument(
         "-p", "--predicate", metavar="EXPR", default=None,
@@ -83,18 +83,17 @@ def main():
         for name, view_cls in view_classes.items():
             try:
                 axes = view_cls.extract(ds).render(**kwargs)
+                if args.save_dir:
+                    publish_plots(axes, showplot=False, saveplot=True, dirname=args.save_dir, file_name=view_cls.default_filename)
+                    print(f"Saved {os.path.join(args.save_dir, view_cls.default_filename)}")
+                    pyplot.close('all')
+                elif args.output:
+                    dirname = os.path.dirname(os.path.abspath(args.output))
+                    file_name = os.path.basename(args.output)
+                    publish_plots(axes, showplot=False, saveplot=True, dirname=dirname, file_name=file_name)
             except DataStoreError as e:
                 print(f"{parser.prog}: {name}: {e}", file=sys.stderr)
                 failed = True
-                continue
-            if args.save_dir:
-                publish_plots(axes, showplot=False, saveplot=True, dirname=args.save_dir, file_name=view_cls.default_filename)
-                print(f"Saved {os.path.join(args.save_dir, view_cls.default_filename)}")
-                pyplot.close('all')
-            elif args.output:
-                dirname = os.path.dirname(os.path.abspath(args.output))
-                file_name = os.path.basename(args.output)
-                publish_plots(axes, showplot=False, saveplot=True, dirname=dirname, file_name=file_name)
         if not args.save_dir and not args.output:
             pyplot.show()
         sys.exit(1 if failed else 0)
