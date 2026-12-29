@@ -254,20 +254,43 @@ If `stats.log` is missing from a role directory, the most likely cause is that `
 
 ## Step 6: Plot
 
-From Python (e.g. a Jupyter notebook or a script):
+In a Jupyter notebook, load one run and plot its latency contributions.
 
 ```python
 from VRTstatistics.datastore import DataStore
-from VRTstatistics.plots import plot_latencies
+from VRTstatistics.plots import PlotStyle  # Also registers the standard renderers
+from VRTstatistics.views import LatencyView
 import matplotlib.pyplot as plt
 
 ds = DataStore("run-YYYYMMDD-HHMM/combined.json")
 ds.load()
-plot_latencies(ds)
+style = PlotStyle(figsize=(8, 5))
+axes = LatencyView.extract(ds).render(style=style)
 plt.show()
 ```
 
-See `plots.py` for other available plot functions: `plot_framerates`, `plot_resources`, `plot_latencies_per_tile`, etc.
+`LatencyView.extract(ds).render(style=style)` uses the registered extractor and renderer.
+To pass options directly to those functions, see the [experiment script](readme.md#system-oriented-experiment-structure).
+
+For batch output, copy both files in [examples/plots](examples/plots) to your experiment directory.
+Run the following commands there, replacing `variant` with a directory containing `run-*/combined.json`.
+
+```sh
+python create_plots.py variant
+python create_plots.py variant --all
+```
+
+The first command writes latency contributions, resource usage and peak CPU usage to each
+run's `plots/` directory. Each view gets a PDF, with one page per figure. The second
+command tries every registered view, skipping those without suitable data. Both ignore
+discarded `_run-*` directories and runs without a `combined.json` file.
+
+The [peak CPU example](examples/plots/vrts_peak_cpu.py) registers its own extractor and
+renderer on import. You can also run it on its own from the experiment directory.
+
+```sh
+VRTstatistics-plot --module vrts_peak_cpu --type peak-cpu -d variant/run-YYYYMMDD-HHMM/combined.json
+```
 
 ## Common issues
 

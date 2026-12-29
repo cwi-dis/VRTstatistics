@@ -73,9 +73,11 @@ This is what the `prerecorded` variant in the VR2Gather `RepresentationPointclou
 - **Experiment script** — the preferred approach for production output. Create a `create_plots.py` in your experiment directory using the extract / render / publish pipeline:
 
   ```python
+  from glob import glob
   from VRTstatistics.datastore import DataStore
-  from VRTstatistics.plots import PlotStyle, render_latencies, render_resources, render_framerates_and_dropped, publish_plots
-  from VRTstatistics.views import extract_latencies, extract_resources, extract_framerates
+  from VRTstatistics.plots import PlotStyle, render_latencies, publish_plots
+  from VRTstatistics.views import extract_latencies
+  import matplotlib.pyplot as plt
 
   style = PlotStyle(figsize=(6.4, 3.5), legend_kwargs=dict(ncols=2, labelspacing=0.2))
   for run_dir in sorted(glob("variant/run-*")):
@@ -83,11 +85,12 @@ This is what the `prerecorded` variant in the VR2Gather `RepresentationPointclou
       ds.load()
       axes = render_latencies(extract_latencies(ds), style=style)
       publish_plots(axes, dirname=run_dir, file_name="latencies.pdf", saveplot=True, showplot=False)
+      plt.close("all")
   ```
 
-  One `PlotStyle` instance is reused across all plots and all runs, keeping output visually consistent. The older `plot_latencies(ds, ...)` convenience wrappers still work but are no longer recommended.
+  One `PlotStyle` instance is reused across all plots and all runs, keeping output visually consistent. See [create_plots.py](examples/plots/create_plots.py) for a runnable example. The older `plot_latencies(ds, ...)` convenience wrappers still work but are no longer recommended.
 
-- **Custom plot types** — define a `View` subclass with `name`, `default_filename`, and a docstring, plus standalone `extract_*` and `render_*` functions, then call `MyView.register_extractor(...)` and `MyView.register_renderer(...)`. A name already used by another `View` is an error, unless you declare `class MyView(View, replace=True)`. After `import my_module` the new type appears in `--list-types` and is usable via `view_cls.extract(ds).render()`. See issue #31 for planned examples.
+- **Custom plot types** — define a `View` subclass with `name`, `default_filename`, and a docstring, plus standalone `extract_*` and `render_*` functions, then call `MyView.register_extractor(...)` and `MyView.register_renderer(...)`. A name already used by another `View` is an error, unless you declare `class MyView(View, replace=True)`. After `import my_module` the new type appears in `--list-types` and is usable via `view_cls.extract(ds).render()`. See [vrts_peak_cpu.py](examples/plots/vrts_peak_cpu.py) for a complete example.
 
   An experiment that needs more than a few custom types should have its own analysis module, see [Per-experiment analysis module](#per-experiment-analysis-module).
 
