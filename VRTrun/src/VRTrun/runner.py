@@ -33,6 +33,7 @@ class Runner:
         self.host = host
         self.role = role
         self.running = None
+        self.status_code: int | None = None
         self.verbose = verbose
         return
         if not config:
@@ -145,34 +146,43 @@ class Runner:
 
     def run(self) -> None:
         assert self.running == None
-        self.running = threading.Thread(target=self._run_server_thread)
+        # A stalled /run must not keep the client alive after an interrupted session.
+        self.running = threading.Thread(target=self._run_server_thread, daemon=True)
         self.running.start()
 
-    def wait(self) -> int:
+    def wait(self, *, stop_on_interrupt: bool = True) -> int:
         assert self.running != None
         try:
-            self.running.join()
+            # An indefinite join can defer Ctrl-C on Windows until /run returns.
+            while self.running.is_alive():
+                self.running.join(timeout=0.5)
         except KeyboardInterrupt:
-            print("VRTRun: KeyboardInterrupt. Sending kill to server")
-            self.kill()
-            print("VRTRun: Waiting for process to finish after kill")
-            self.running.join()
-            print("VRTRun: Process finished after kill")
-        rv = self.status_code
-        return rv
+            if stop_on_interrupt:
+                self.kill()
+            raise
+        if self.status_code is None:
+            raise RuntimeError(f"Runner {self.role} finished without a response")
+        return self.status_code
 
     def kill(self) -> None:
+        # /kill has no session id. Don't stop a later job on a finished host.
+        if self.status_code is not None:
+            return
         url = f"http://{self.host}:{RunnerServerPort}/kill"
         if self.verbose:
             print(f"VRTRun: + POST {url}")
-        r = requests.post(url)
-        r.raise_for_status()
-        self.status_code = r.status_code if r.status_code != 200 else 0
+        try:
+            r = requests.post(url, timeout=5)
+            if r.status_code == 400 and r.text.strip() == "400: kill: no process":
+                return
+            r.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"VRTRun: Failed to stop {self.role} ({self.host}): {exc}", file=sys.stderr)
         
     def _run_server_thread(self):
         url = f"http://{self.host}:{RunnerServerPort}/run"
         if self.verbose:
             print(f"VRTRun: + POST {url}", file=sys.stderr)
         response = requests.post(url)
-        print(response.text)
         self.status_code = response.status_code if response.status_code != 200 else 0
+        print(response.text)
