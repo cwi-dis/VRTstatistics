@@ -53,16 +53,22 @@ class Session:
     def wait(self) -> int:
         if self.verbose:
             print("VRTRun: Waiting for processes to finish...", file=sys.stderr)
-        # xxxjack it would be good to be able to abort the runners with control-C
         all_status = 0
-        for runner in self.runners:
-            sts = runner.wait()
-            if self.verbose or sts != 0:
-                print(f"VRTRun: Runner {runner.role} returned {sts}", file=sys.stderr)
-            if sts != 0:
-                all_status = sts
-        if self.orchestrator:
-            self.orchestrator.stop()
+        try:
+            for runner in self.runners:
+                sts = runner.wait(stop_on_interrupt=False)
+                if self.verbose or sts != 0:
+                    print(f"VRTRun: Runner {runner.role} returned {sts}", file=sys.stderr)
+                if sts != 0:
+                    all_status = sts
+        except KeyboardInterrupt:
+            print("VRTRun: Interrupted. Stopping runners...", file=sys.stderr)
+            for runner in self.runners:
+                runner.kill()
+            raise
+        finally:
+            if self.orchestrator:
+                self.orchestrator.stop()
         return all_status
 
     def receive_results(self) -> None:
